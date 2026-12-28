@@ -1,0 +1,64 @@
+--- a/libfprint/drivers/gdix51c0/gdix51c0.c
++++ b/libfprint/drivers/gdix51c0/gdix51c0.c
+@@ -492,4 +492,8 @@
+ /* ------------------------------------------------------------------ */
+
++static gboolean gdix51c0_boot_probe (FpiDeviceGdix51c0 *self, GError **error);
++static gboolean gdix51c0_init_sequence (FpiDeviceGdix51c0 *self, guint32 *probe_id,
++                                         GError **error);
++
+ static void
+ gdix51c0_open (FpDevice *dev)
+@@ -570,6 +574,31 @@
+   fpi_device_set_nr_enroll_stages (
+     dev, GOODIX_CHICAGO_ENGINE_REQUIRED_SAMPLES);
+
++  /* The local probe opts in on its own FpDevice. No daemon-wide setting,
++   * no enrollment, no read of OTP, and no entry into the pairing path. */
++  if (g_object_get_data (G_OBJECT (dev), "mrgf-check-chip"))
++    {
++      guint32 id = 0;
++
++      if (!gdix51c0_boot_probe (self, &err) ||
++          !gdix51c0_init_sequence (self, &id, &err))
++        {
++          gdix51c0_irq_poll_set_fd (-1);
++          close (self->spi_fd);
++          self->spi_fd = -1;
++          gdix51c0_close_gpios (self);
++          if (!err)
++            g_set_error_literal (&err, G_IO_ERROR, G_IO_ERROR_FAILED,
++                                 "gdix51c0: chip check failed");
++        }
++      else
++        {
++          g_object_set_data (G_OBJECT (dev), "mrgf-chip-id", GUINT_TO_POINTER (id));
++        }
++      fpi_device_open_complete (dev, err);
++      return;
++    }
++
+   {
+     const char *warm_session = g_getenv (GDIX51C0_ENV_WARM_SESSION);
+
+@@ -754,3 +783,3 @@
+ static gboolean
+-gdix51c0_init_sequence (FpiDeviceGdix51c0 *self, GError **error)
++gdix51c0_init_sequence (FpiDeviceGdix51c0 *self, guint32 *probe_id, GError **error)
+ {
+@@ -938,4 +967,10 @@
+            self->sensor_profile->algorithm_name);
+
++  if (probe_id)
++    {
++      *probe_id = chip_id;
++      return TRUE;
++    }
++
+   /* Per-unit analog DAC bias.  Self-calibrated from the sensor OTP below, exactly
+    * like Windows (ChicagoHU_OTP_DAC_Check): the "ft dac" lives at OTP[0x32..0x35]
+@@ -1995,3 +2030,3 @@
+
+-  if (!gdix51c0_init_sequence (self, error))
++  if (!gdix51c0_init_sequence (self, NULL, error))
+     return FALSE;

@@ -1,0 +1,2 @@
+# Firmware reports both HID and CID. Leave existing bindings and overrides alone.
+ACTION=="add", SUBSYSTEM=="spi", KERNEL=="spi-GDIX51C0:00", ENV{MODALIAS}=="acpi:GDIX51C0:*", ATTR{[dmi/id]product_name}=="MRGF-XX", DRIVER=="", ATTR{driver_override}=="|(null)", RUN{builtin}+="kmod load spi:spidev", RUN+="/bin/sh -c 'echo spidev > %S%p/driver_override && echo %k > %S%p/subsystem/drivers/spidev/bind'"
