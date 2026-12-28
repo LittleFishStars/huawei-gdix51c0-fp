@@ -12,15 +12,16 @@ checkdepends=(appstream)
 conflicts=('gdix51c0-fp')
 options=(!debug)
 _lib=80a4b5ec612892c5c056c48dddaa561452cf37ec
+_libdir="libfprint-$_lib"
 _spi=ddd4843bc4978c5d77f6d1ae49cce4ddad718de4
-source=("libfprint-$_lib.tar.gz::https://gitlab.freedesktop.org/libfprint/libfprint/-/archive/$_lib/libfprint-$_lib.tar.gz"
+source=("https://gitlab.freedesktop.org/libfprint/libfprint/-/archive/$_lib/$_libdir.tar.gz"
         "goodix-spi-$_spi.tar.gz::https://codeload.github.com/snikulin/libfprint-goodix-spi/tar.gz/$_spi")
-sha256sums=('cd0997590f510d58f60ae560bda5f131fbea050a729bfd0f0a4cc8417be23170'
+sha256sums=('32edbc02a1eb008cb7a0e3e581fe95dada564dd8bc52d547750c5b4939d29411'
             'd01c34c2c5ea4ec6e32b8b3302abf54e4b3757ad5d87560db6a58b1dd29a806c')
 
 prepare() {
     local spi="$srcdir/libfprint-goodix-spi-$_spi"
-    cd "$srcdir/libfprint-v1.94.100-$_lib"
+    cd "$srcdir/$_libdir"
     mkdir -p libfprint/lib libfprint/drivers/goodix-spi tests/goodix-spi
     cp -r "$spi/drivers/gdix51c0" libfprint/drivers/
     cp -r "$spi/lib/goodix" libfprint/lib/
@@ -32,7 +33,7 @@ prepare() {
 }
 
 build() {
-    meson setup build "libfprint-v1.94.100-$_lib" --buildtype=release --prefix=/usr \
+    meson setup build "$_libdir" --buildtype=release --prefix=/usr \
         -Ddoc=false -Dintrospection=false -Dgtk-examples=false -Dinstalled-tests=false \
         -Dudev_hwdb=disabled
     ninja -C build --quiet
@@ -52,6 +53,6 @@ package() {
     install -Dm755 build/check-chip "$pkgdir/usr/lib/$pkgname/check-chip"
     install -Dm644 "$startdir/50-huawei-mrgf.conf" -t "$pkgdir/usr/lib/systemd/system/fprintd.service.d"
     install -Dm644 "$startdir/71-huawei-mrgf-fprint.rules" -t "$pkgdir/usr/lib/udev/rules.d"
-    install -Dm644 "libfprint-v1.94.100-$_lib/COPYING" "libfprint-goodix-spi-$_spi/LICENSE" \
+    install -Dm644 "$_libdir/COPYING" "libfprint-goodix-spi-$_spi/LICENSE" \
         -t "$pkgdir/usr/share/licenses/$pkgname"
 }
