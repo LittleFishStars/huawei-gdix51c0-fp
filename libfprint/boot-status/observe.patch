@@ -1,0 +1,50 @@
+--- a/libfprint/drivers/gdix51c0/gdix51c0.c
++++ b/libfprint/drivers/gdix51c0/gdix51c0.c
+@@ -25,6 +25,7 @@
+ #include "../../lib/goodix/common/goodix-mcu-config.h"
+ #include "../../lib/goodix/common/goodix-sensor-profile.h"
+ #include "../../lib/goodix/common/goodix-wire.h"
++#include "boot-status.h"
+ #include "gdix51c0.h"
+ #include "../../lib/goodix/chicago/goodix-chicago-calibration.h"
+ #include "../../lib/goodix/chicago/goodix-chicago-enrollment.h"
+@@ -689,6 +690,7 @@
+     .irq_events = self->irq_events,
+   };
+
++  mrgf_boot_event (MRGF_RESET, NULL, 0);
+   gdix51c0_irq_drain (self->irq_req, self->irq_events);
+   if (!gdix51c0_reset_pulse (self->gpio_chip, self->reset_offset, error))
+     return FALSE;
+@@ -826,6 +828,7 @@
+       fp_warn ("gdix51c0: get-EVK attempt %u/3 failed (%s); hard reset and "
+                "500 ms retry like Windows",
+                evk_attempt, evk_error ? evk_error->message : "?");
++      mrgf_boot_event (MRGF_RESET, NULL, 0);
+       if (!gdix51c0_reset_pulse (self->gpio_chip, self->reset_offset, error))
+         return FALSE;
+       g_usleep (500000);
+@@ -869,6 +872,7 @@
+     if (!mcu_state)
+       return FALSE;
+
++    mrgf_boot_event (MRGF_STATE, mcu_state, mcu_state_len);
+     gdix51c0_debug_mcu_state_resp (mcu_state, mcu_state_len);
+   }
+
+@@ -3741,6 +3745,7 @@
+           return NULL;
+         }
+
++      mrgf_boot_event (MRGF_PRESENT, NULL, 0);
+       gdix51c0_report_finger_status_on_main (self, FP_FINGER_STATUS_PRESENT);
+
+       raw = gdix51c0_capture_image_raw (self, GDIX51C0_CMD_IMAGE_T1, FALSE, &local_error);
+@@ -4090,6 +4095,7 @@
+       goto out;
+     }
+
++  mrgf_boot_event (MRGF_WAIT, NULL, 0);
+   gdix51c0_report_finger_status_on_main (self, FP_FINGER_STATUS_NEEDED);
+   for (guint attempt = 1; attempt <= GDIX51C0_VERIFY_CAPTURE_ATTEMPTS; attempt++)
+     {
