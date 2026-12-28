@@ -8,9 +8,13 @@ Arch Linux 的系统指纹服务可通过 [libfprint 适配包](libfprint/) 使�
 
 ## 在 Arch Linux 上安装
 
-从 `fingerprint/` 目录开始。若 `dist/` 已有本版本的安装包，进入 `libfprint/` 后跳过 `mkdir` 和 `makepkg` 两行。
+本项目已从 [华为笔记本 Linux 工具集](https://github.com/LittleFishStars/huawei-linux-tools) 拆出，保留原指纹项目的提交历史。系统指纹服务使用 [libfprint/PKGBUILD](libfprint/PKGBUILD) 构建。根目录的 [PKGBUILD](PKGBUILD) 供旧版 DKMS 调试工具使用。
+
+首次使用请克隆独立仓库。已有源码时从仓库根目录执行 `cd libfprint`。若 `dist/` 已有本版本的安装包，可跳过 `mkdir` 和 `makepkg` 两行。
 
 ```bash
+git clone https://github.com/LittleFishStars/huawei-gdix51c0-fp.git
+cd huawei-gdix51c0-fp
 cd libfprint
 mkdir -p ../dist
 PKGDEST="$PWD/../dist" makepkg -s
@@ -72,9 +76,10 @@ fprintd-list "$USER"
 | 加密 | TLS 1.2，cipher `PSK-AES128-GCM-SHA256`，PSK identity `Client_identity` |
 | 密钥封装 | 102 字节 white-box 容器，写入寄存器 `0xbb010003` |
 
-## 目录
+## 仓库目录
 
 ```
+libfprint/   系统 fprintd 适配包、芯片探测、安装、配对与录入工具
 driver/      gdix51c0_fp.c + Makefile   内核传输模块（开发用）
 tools/       gdix51c0/                  用户态协议栈（Python）
   transport.py   /dev/gdix51c0 的 ioctl 封装
@@ -86,7 +91,7 @@ tools/       gdix51c0/                  用户态协议栈（Python）
   image.py       RAW12 解码与 PGM/ASCII 输出
   session.py     初始化序列、采图、FDT
 packaging/   dkms.conf.in / Makefile.kbuild / .install / 启动器
-PKGBUILD     pacman 包定义（本项目以 pacman 包交付）
+PKGBUILD     旧版 DKMS 调试工具的包定义
 tests/       假设备驱动的协议时序单测（不需硬件）
 docs/        逆向报告
 analysis/    ACPI 与协议取证材料

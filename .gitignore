@@ -23,8 +23,13 @@ src/
 *.pkg.tar.zst
 *.pkg.tar.xz
 *.pkg.tar.gz
+/libfprint/*.tar.gz
+/libfprint/*.tar.gz.part
 
-# 采到的指纹图（生物特征，不该进仓库）
+# 配对密钥、指纹模板和原始采集数据仅保留在本机
+*.psk
+*.fprint
+*.raw
 *.pgm
 *.png
 !docs/**/*.png
