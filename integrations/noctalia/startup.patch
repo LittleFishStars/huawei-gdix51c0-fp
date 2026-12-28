@@ -1,0 +1,342 @@
+diff --git a/meson.build b/meson.build
+index aa76f5f..9552240 100644
+--- a/meson.build
++++ b/meson.build
+@@ -216,7 +216,7 @@ noctalia_greeter_executable = executable('noctalia-greeter',
+   cpp_args: [
+     '-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow',
+     '-DNOCTALIA_GREETER_VERSION="' + meson.project_version() + '"',
+-    '-DNOCTALIA_GREETER_ASSETS_DIR="' + meson.project_source_root() / 'assets' + '"',
++    '-DNOCTALIA_GREETER_ASSETS_DIR="' + get_option('prefix') / get_option('datadir') / 'noctalia-greeter' / 'assets' + '"',
+     '-DNOCTALIA_GREETER_INSTALLED_ASSETS_DIR="' + get_option('datadir') / 'noctalia-greeter' / 'assets' + '"',
+     '-DNOCTALIA_GREETER_INSTALLED_POLICY_PATH="' + get_option('prefix') / get_option('datadir') / 'polkit-1' / 'actions' / 'org.noctalia.greeter.apply-appearance.policy' + '"',
+   ],
+diff --git a/src/greeter/greeter.cpp b/src/greeter/greeter.cpp
+index 9cf14ae..b752e8d 100644
+--- a/src/greeter/greeter.cpp
++++ b/src/greeter/greeter.cpp
+@@ -152,8 +152,35 @@ int Greeter::run(WaylandClient& client, const std::atomic<bool>& shutdownRequest
+     (void)resumeMonitor.start([this]() { m_exitRequested = true; });
+   }
+
++  // The launcher opts in for one account. Consume the request once across
++  // all outputs, even if the UI declines it or the session later fails.
++  std::string startupUser;
++  if (std::getenv("GREETD_SOCK") != nullptr) {
++    if (const auto* user = std::getenv("NOCTALIA_GREETER_FINGERPRINT_USER")) {
++      startupUser = user;
++    }
++  }
++  constexpr auto unscheduled = std::chrono::steady_clock::time_point::max();
++  auto startupDeadline = unscheduled;
+   while (!m_exitRequested && !shutdownRequested.load(std::memory_order_relaxed)) {
+     client.repeatTick();
++    if (!startupUser.empty()) {
++      if (m_userInteracted || m_greetdUnavailable || m_authSurface) {
++        startupUser.clear();
++      } else if (std::any_of(m_views.begin(), m_views.end(), [this](const auto& view) {
++                   return view.surface.get() == m_activeSurface && view.window->hasPresentedFrame();
++                 })) {
++        const auto now = std::chrono::steady_clock::now();
++        if (startupDeadline == unscheduled) {
++          startupDeadline = now + std::chrono::milliseconds(750);
++        } else if (now >= startupDeadline) {
++          m_activeSurface->tryStartupFingerprint(startupUser);
++          startupUser.clear();
++        }
++      } else {
++        startupDeadline = unscheduled;
++      }
++    }
+
+     for (auto& view : m_views) {
+       if (view.surface->updateClock()) {
+@@ -185,6 +212,10 @@ int Greeter::run(WaylandClient& client, const std::atomic<bool>& shutdownRequest
+     GPollFD glibPoll{};
+     int glibPriority = 0;
+     int pollTimeout = timeoutMs;
++    if (!startupUser.empty() && startupDeadline != unscheduled) {
++      const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(startupDeadline - std::chrono::steady_clock::now());
++      pollTimeout = std::min(pollTimeout, std::max(0, static_cast<int>(remaining.count())));
++    }
+     if (resumeMonitor.active()) {
+       resumeMonitor.prepareDispatch(glibPriority, glibPoll, pollTimeout);
+     }
+@@ -565,6 +596,7 @@ void Greeter::setupInputCallbacks(WaylandClient& client) {
+ void Greeter::onKeyboardEvent(
+     std::uint32_t sym, std::uint32_t utf32, std::uint32_t modifiers, bool pressed, bool preedit
+ ) {
++  m_userInteracted |= pressed || preedit;
+   GreeterSurface* surface = m_activeSurface;
+   if (surface == nullptr && !m_views.empty()) {
+     surface = m_views.front().surface.get();
+@@ -587,12 +619,14 @@ void Greeter::onPointerMotion(GreeterWindow& window, double x, double y) {
+ }
+
+ void Greeter::onPointerButton(GreeterWindow& window, double x, double y, std::uint32_t button, bool pressed) {
++  m_userInteracted |= pressed;
+   if (View* view = viewForWindow(window)) {
+     view->surface->onPointerEvent(static_cast<float>(x), static_cast<float>(y), button, pressed);
+   }
+ }
+
+ void Greeter::onPointerAxis(GreeterWindow& window, double x, double y, std::uint32_t axis, float axisLines) {
++  m_userInteracted = true;
+   if (View* view = viewForWindow(window)) {
+     view->surface->onPointerAxis(static_cast<float>(x), static_cast<float>(y), axis, axisLines);
+   }
+diff --git a/src/greeter/greeter.h b/src/greeter/greeter.h
+index 635f711..375abf1 100644
+--- a/src/greeter/greeter.h
++++ b/src/greeter/greeter.h
+@@ -71,4 +71,5 @@ private:
+   bool m_pendingOutputSync = false;
+   bool m_syncingOutputWindows = false;
+   bool m_greetdUnavailable = false;
++  bool m_userInteracted = false;
+ };
+diff --git a/src/greeter/greeter_surface.cpp b/src/greeter/greeter_surface.cpp
+index 8fc3a68..37b0f0c 100644
+--- a/src/greeter/greeter_surface.cpp
++++ b/src/greeter/greeter_surface.cpp
+@@ -328,7 +328,12 @@ void GreeterSurface::initialize(RenderContext* context) {
+   pwField->setPlaceholder("Type password");
+   pwField->setPasswordMode(true);
+   pwField->setControlHeight(Style::controlHeight());
+-  pwField->setOnChange([this](const std::string& value) { m_password = value; });
++  pwField->setOnChange([this](const std::string& value) {
++    m_password = value;
++    if (m_startupAuth == StartupAuth::Scanning && !value.empty()) {
++      (void)cancelAuthentication(true);
++    }
++  });
+   pwField->setOnSubmit([this](const std::string&) { tryAuthenticate(); });
+   m_passwordField = pwField.get();
+   m_passwordField->setZIndex(6);
+@@ -792,6 +797,10 @@ void GreeterSurface::mirrorStateFrom(const GreeterSurface& other) {
+   }
+
+   const bool schemeChanged = m_selectedScheme != other.m_selectedScheme;
++  if (m_startupAuth != StartupAuth::Idle && (m_selectedSession != other.m_selectedSession
++      || m_username != other.m_username || m_passwordVisible != other.m_passwordVisible)) {
++    (void)cancelAuthentication();
++  }
+   if (m_username != other.m_username || m_passwordVisible != other.m_passwordVisible) {
+     clearPasswordInput();
+   }
+@@ -1438,7 +1447,35 @@ void GreeterSurface::layoutScene(std::uint32_t width, std::uint32_t height) {
+   }
+ }
+
++void GreeterSurface::tryStartupFingerprint(std::string_view user) {
++  if (user.empty() || m_username != user || !m_allowEmptyPassword || !m_passwordVisible
++      || !m_password.empty() || !m_greetdClient || m_greetdUnavailable || m_sharedAuthBlocked
++      || m_authSessionStarted || m_authenticating || m_authCancelRequested || awaitingReply() || menuOpen()
++      || m_selectedUser >= m_users.size() || m_users[m_selectedUser] != user
++      || m_selectedUser >= m_userUids.size() || m_userUids[m_selectedUser] < 1000
++      || m_selectedSession >= m_sessions.size() || m_sessions[m_selectedSession].desktopId.empty()
++      || m_sessions[m_selectedSession].command.empty() || m_sessions[m_selectedSession].sessionType != "wayland") {
++    return;
++  }
++  // Use the normal empty submission path. Only greetd decides whether PAM succeeded.
++  m_startupAuth = StartupAuth::Scanning;
++  tryAuthenticate();
++  if (!m_authSessionStarted) {
++    m_startupAuth = StartupAuth::Idle;
++    return;
++  }
++  kLog.info("startup fingerprint request started");
++  updateStatus("请轻触指纹区，或输入密码", false);
++}
++
+ void GreeterSurface::tryAuthenticate() {
++  if (m_startupAuth == StartupAuth::Editing && m_authCancelRequested && !m_password.empty()) {
++    // Explicit submit only. The previous PAM conversation must drain first.
++    m_startupAuth = StartupAuth::Submitted;
++    updateStatus("正在等待指纹验证结束，按 Esc 取消", false);
++    syncAuthInteractivity();
++    return;
++  }
+   // Ignore re-submits while a request is already in flight.
+   if (m_greetdClient == nullptr || m_greetdUnavailable || m_sharedAuthBlocked || awaitingReply()) {
+     return;
+@@ -1523,6 +1560,8 @@ void GreeterSurface::handleGreetdResponse(const GreetdResponse& response) {
+
+   // Cancel ack drained the queue; re-enable input it had locked.
+   if (expected == AuthRequest::Cancel) {
++    const bool submitted = m_startupAuth == StartupAuth::Submitted && m_authCancelRequested;
++    m_startupAuth = StartupAuth::Idle;
+     if (m_authCancelRequested) {
+       if (response.type != GreetdResponseType::Success) {
+         reportGreetdTransportError(
+@@ -1541,6 +1580,9 @@ void GreeterSurface::handleGreetdResponse(const GreetdResponse& response) {
+     }
+     syncAuthInteractivity();
+     commitImmediateFrame(false);
++    if (submitted && m_passwordVisible && !m_password.empty()) {
++      tryAuthenticate();
++    }
+     return;
+   }
+
+@@ -1559,6 +1601,14 @@ void GreeterSurface::handleGreetdResponse(const GreetdResponse& response) {
+       }
+     } else {
+       // Auth finished; launch the session.
++      if (m_startupAuth == StartupAuth::Scanning) {
++        if (m_hasPendingResponse) {
++          (void)cancelAuthentication();
++          return;
++        }
++        kLog.info("startup fingerprint conversation accepted by greetd");
++        m_startupAuth = StartupAuth::Idle;
++      }
+       beginSessionStart();
+     }
+     return;
+@@ -1595,6 +1645,11 @@ void GreeterSurface::handleAuthMessage(const GreetdAuthMessage& message) {
+
+   // Secret / Visible prompt. Answer with already-submitted input if we have it
+   // (empty is allowed), otherwise surface the prompt and wait for the user.
++  if (m_startupAuth == StartupAuth::Scanning && (message.type != GreetdAuthMessageType::Secret
++      || !m_hasPendingResponse || !m_pendingResponse.empty())) {
++    (void)cancelAuthentication();
++    return;
++  }
+   if (m_hasPendingResponse) {
+     const std::string response = m_pendingResponse;
+     m_hasPendingResponse = false;
+@@ -1627,7 +1682,8 @@ void GreeterSurface::postAuthResponse(const std::string& data) {
+ }
+
+ void GreeterSurface::syncAuthInteractivity() {
+-  const bool busy = m_greetdUnavailable || m_sharedAuthBlocked || m_authCancelRequested || awaitingReply();
++  const bool typing = m_startupAuth == StartupAuth::Scanning || m_startupAuth == StartupAuth::Editing;
++  const bool busy = m_greetdUnavailable || m_sharedAuthBlocked || (!typing && (m_authCancelRequested || awaitingReply()));
+   if (m_passwordField != nullptr) {
+     m_passwordField->setEnabled(!busy);
+   }
+@@ -1646,6 +1702,7 @@ void GreeterSurface::setSharedAuthBlocked(const bool blocked) {
+ }
+
+ void GreeterSurface::setGreetdUnavailable(const std::string_view reason) {
++  m_startupAuth = StartupAuth::Idle;
+   m_greetdUnavailable = true;
+   m_authCancelRequested = false;
+   m_authenticating = false;
+@@ -1722,10 +1779,16 @@ void GreeterSurface::beginSessionStart() {
+   m_pendingReplies.push_back(AuthRequest::StartSession);
+ }
+
+-bool GreeterSurface::cancelAuthentication() {
++bool GreeterSurface::cancelAuthentication(bool editingPassword) {
+   if (!m_pendingReplies.empty() && m_pendingReplies.front() == AuthRequest::StartSession) {
+     return false;
+   }
++  if (!editingPassword && m_startupAuth != StartupAuth::Idle) {
++    m_startupAuth = StartupAuth::Idle;
++    clearPasswordInput();
++    updateStatus("正在取消指纹验证", false);
++    syncAuthInteractivity();
++  }
+   if (m_authCancelRequested || (!m_authSessionStarted && !awaitingReply())) {
+     return true;
+   }
+@@ -1734,8 +1797,13 @@ bool GreeterSurface::cancelAuthentication() {
+   m_secretPromptWaiting = false;
+   m_hasPendingResponse = false;
+   m_pendingResponse.clear();
+-  clearPasswordInput();
+-  updateStatus(kAuthCancelStatus, false);
++  if (editingPassword) {
++    m_startupAuth = StartupAuth::Editing;
++    updateStatus("输入密码后按回车", false);
++  } else {
++    clearPasswordInput();
++    updateStatus(kAuthCancelStatus, false);
++  }
+   // IPC is lockstep. Drain the outstanding reply before sending cancel, and
+   // keep the shared owner through both that reply and the cancel ack.
+   const bool cancelled = awaitingReply() || resetAuthSession();
+@@ -1779,7 +1847,17 @@ void GreeterSurface::onAuthError(const GreetdError& error) {
+   m_pendingResponse.clear();
+   m_pendingReplies.clear();
+   clearPasswordInput();
+-  updateStatus(error.description, true);
++  if (m_startupAuth == StartupAuth::Scanning) {
++    kLog.info("startup fingerprint conversation ended without login");
++    m_startupAuth = StartupAuth::Idle;
++    if (error.type == GreetdErrorType::AuthError) {
++      updateStatus("请输入密码，或按回车重试指纹", false);
++    } else {
++      updateStatus(error.description, true);
++    }
++  } else {
++    updateStatus(error.description, true);
++  }
+   kLog.warn("authentication failed: {}", error.description);
+   if (!resetAuthSession()) {
+     return;
+@@ -2317,6 +2395,9 @@ void GreeterSurface::closeMenusAndRestoreFocus() {
+ }
+
+ void GreeterSurface::selectSession(std::size_t index) {
++  if (index != m_selectedSession && m_startupAuth != StartupAuth::Idle) {
++    (void)cancelAuthentication();
++  }
+   if (index >= m_sessions.size()) {
+     return;
+   }
+@@ -3234,6 +3315,10 @@ void GreeterSurface::activateMenuHighlight() {
+ }
+
+ bool GreeterSurface::handleNavigationKey(std::uint32_t sym, std::uint32_t utf32, std::uint32_t modifiers) {
++  if (m_startupAuth != StartupAuth::Idle && KeySymbol::isEscape(sym)) {
++    (void)cancelAuthentication();
++    return true;
++  }
+   if (m_authenticating && !KeySymbol::isEscape(sym)) {
+     return false;
+   }
+diff --git a/src/greeter/greeter_surface.h b/src/greeter/greeter_surface.h
+index c2ad6b9..667ebd0 100644
+--- a/src/greeter/greeter_surface.h
++++ b/src/greeter/greeter_surface.h
+@@ -61,6 +61,7 @@ public:
+
+   // Drive the greetd auth conversation forward when its socket is readable.
+   void onGreetdReadable();
++  void tryStartupFingerprint(std::string_view user);
+   // Fail closed without sending another request when the shared greetd backend
+   // can no longer make progress.
+   void setGreetdUnavailable(std::string_view reason);
+@@ -69,7 +70,7 @@ public:
+   void setSharedAuthBlocked(bool blocked);
+   // Cancel before changing the shared account selection. Keep ownership until
+   // the cancel reply; refuse changes once the session handoff has started.
+-  [[nodiscard]] bool cancelAuthentication();
++  [[nodiscard]] bool cancelAuthentication(bool editingPassword = false);
+   // True while this surface is mid-conversation with greetd.
+   [[nodiscard]] bool authInProgress() const noexcept { return m_authenticating; }
+
+@@ -244,6 +245,8 @@ private:
+   bool m_canRebootToFirmware = false;
+
+   bool m_allowEmptyPassword = false;
++  enum class StartupAuth { Idle, Scanning, Editing, Submitted };
++  StartupAuth m_startupAuth = StartupAuth::Idle;
+
+   // greetd replies in request order, so m_pendingReplies (a FIFO of these) tells
+   // which request each reply answers.
+diff --git a/src/greeter/greeter_window.h b/src/greeter/greeter_window.h
+index 8149084..fbe8fad 100644
+--- a/src/greeter/greeter_window.h
++++ b/src/greeter/greeter_window.h
+@@ -40,6 +40,7 @@ public:
+   void renderNow();
+
+   [[nodiscard]] std::uint32_t width() const noexcept { return m_width; }
++  [[nodiscard]] bool hasPresentedFrame() const noexcept { return m_loggedFirstFrame; }
+   [[nodiscard]] std::uint32_t height() const noexcept { return m_height; }
+   [[nodiscard]] wl_surface* wlSurface() const noexcept { return m_wlSurface; }
+   [[nodiscard]] RenderTarget& renderTarget() noexcept { return m_renderTarget; }
