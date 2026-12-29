@@ -4,19 +4,20 @@
  #include "../../lib/goodix/common/goodix-mcu-config.h"
  #include "../../lib/goodix/common/goodix-sensor-profile.h"
  #include "../../lib/goodix/common/goodix-wire.h"
-+#include "boot-status.h"
++#include "before-reset.h"
  #include "gdix51c0.h"
  #include "../../lib/goodix/chicago/goodix-chicago-calibration.h"
  #include "../../lib/goodix/chicago/goodix-chicago-enrollment.h"
-@@ -689,6 +690,7 @@
+@@ -689,6 +690,8 @@
      .irq_events = self->irq_events,
    };
 
++  mrgf_before_reset (bus.spi_fd, bus.irq_req, bus.irq_offset);
 +  mrgf_boot_event (MRGF_RESET, NULL, 0);
    gdix51c0_irq_drain (self->irq_req, self->irq_events);
    if (!gdix51c0_reset_pulse (self->gpio_chip, self->reset_offset, error))
      return FALSE;
-@@ -826,6 +828,7 @@
+@@ -826,6 +829,7 @@
        fp_warn ("gdix51c0: get-EVK attempt %u/3 failed (%s); hard reset and "
                 "500 ms retry like Windows",
                 evk_attempt, evk_error ? evk_error->message : "?");
@@ -24,7 +25,7 @@
        if (!gdix51c0_reset_pulse (self->gpio_chip, self->reset_offset, error))
          return FALSE;
        g_usleep (500000);
-@@ -869,6 +872,7 @@
+@@ -869,6 +873,7 @@
      if (!mcu_state)
        return FALSE;
 
@@ -32,7 +33,7 @@
      gdix51c0_debug_mcu_state_resp (mcu_state, mcu_state_len);
    }
 
-@@ -3741,6 +3745,7 @@
+@@ -3741,6 +3746,7 @@
            return NULL;
          }
 
@@ -40,7 +41,7 @@
        gdix51c0_report_finger_status_on_main (self, FP_FINGER_STATUS_PRESENT);
 
        raw = gdix51c0_capture_image_raw (self, GDIX51C0_CMD_IMAGE_T1, FALSE, &local_error);
-@@ -4090,6 +4095,7 @@
+@@ -4090,6 +4096,7 @@
        goto out;
      }
 

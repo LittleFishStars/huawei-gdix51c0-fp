@@ -41,13 +41,22 @@ git -C src apply "$here/observe.patch"
 listeners=(src/libfprint/drivers/*/*-listener.c)
 [[ ${#listeners[@]} == 1 && -f ${listeners[0]} ]]
 driver=${listeners[0]%/*}
-cp "$here/boot-status.h" "$driver/"
-cc -std=gnu11 -Wall -Wextra -Werror -Wswitch-enum -O1 -g -fno-omit-frame-pointer \
-    -fsanitize=address,undefined -fno-sanitize-recover=all -I"$driver" \
-    -o test-status "$here/test-boot-status.c" src/libfprint/lib/goodix/common/goodix-wire.c \
-    $(pkg-config --cflags --libs glib-2.0)
+cp "$here/boot-status.h" "$here/before-reset.h" "$driver/"
+compile_test() {
+    cc -std=gnu11 -Wall -Wextra -Werror -Wswitch-enum -O1 -g -fno-omit-frame-pointer \
+        -fsanitize=address,undefined -fno-sanitize-recover=all -I"$driver" \
+        "$@" src/libfprint/lib/goodix/common/goodix-wire.c \
+        $(pkg-config --cflags glib-2.0 libgpiod) $(pkg-config --libs glib-2.0)
+}
+compile_test -o test-status "$here/test-boot-status.c"
 ./test-status
 ./test-status retry
+compile_test -o test-before-reset "$here/test-before-reset.c" \
+    -Wl,--wrap={write,ioctl,clock_gettime,g_get_real_time,g_usleep,g_file_get_contents,gpiod_line_request_get_value}
+for mode in pre-only v1 other late silent invalid valid; do
+    ./test-before-reset "$mode"
+done
+python3 -I -S -B "$here/test-report.py"
 export CFLAGS="-march=x86-64 -mtune=generic -O2 -pipe -fno-plt -fexceptions -Wp,-D_FORTIFY_SOURCE=3 -Wformat -Werror=format-security -fstack-protector-strong -fstack-clash-protection -fcf-protection -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer -ffile-prefix-map=$PWD=/usr/src/fp-status -flto=auto"
 export CXXFLAGS="$CFLAGS -Wp,-D_GLIBCXX_ASSERTIONS"
 export LDFLAGS='-Wl,-O1 -Wl,--sort-common -Wl,--as-needed -Wl,-z,relro -Wl,-z,now -Wl,-z,pack-relative-relocs -flto=auto'

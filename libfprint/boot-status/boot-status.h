@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
-/* Observe an existing MCU state reply. This module has no device or match API. */
+/* Decode just the public state fields. No device or match API here. */
 #pragma once
 
 #include "../../lib/goodix/common/goodix-wire.h"
@@ -7,7 +7,7 @@
 /* Public 22-byte v4 layout for the 0x2504. These are MCU hints only.
  * Never return a result to the authentication path or dump the reply. */
 static void
-mrgf_observe_state (const guint8 *packet, gsize size)
+mrgf_log_state (const char *label, const guint8 *packet, gsize size)
 {
   const guint8 *data = NULL;
   gsize n = 0;
@@ -17,19 +17,19 @@ mrgf_observe_state (const guint8 *packet, gsize size)
       !goodix_wire_decode_command (packet, size, FALSE, &cmd, &data, &n) ||
       cmd != 0xae || n != 22)
     {
-      g_message ("mrgf-boot-v1 state=invalid");
+      g_message ("%s=invalid", label);
       return;
     }
 
   if (data[0] != 4 || data[16] != 0x04 || data[17] != 0x25)
     {
-      g_message ("mrgf-boot-v1 state=unsupported version=%u", (guint) data[0]);
+      g_message ("%s=unsupported version=%u", label, (guint) data[0]);
       return;
     }
 
-  g_message ("mrgf-boot-v1 state=v4 pov_valid=%u available=%u pov_count=%u "
+  g_message ("%s=v4 pov_valid=%u available=%u pov_count=%u "
              "cleared=%u wake_fp=%u wake_ec=%u captures=%u",
-             data[1] & 1u, data[2] & 15u, (guint) data[2] >> 4,
+             label, data[1] & 1u, data[2] & 15u, (guint) data[2] >> 4,
              (guint) data[12], data[13] & 1u, (data[13] >> 1) & 1u,
              (guint) data[19]);
 }
@@ -70,7 +70,7 @@ mrgf_boot_event (MrgfBootStage stage, const guint8 *packet, gsize size)
       g_message ("mrgf-boot-v1 stage=before-reset");
       break;
     case MRGF_STATE:
-      mrgf_observe_state (packet, size);
+      mrgf_log_state ("mrgf-boot-v1 state", packet, size);
       break;
     case MRGF_WAIT:
       g_message ("mrgf-boot-v1 stage=verify-wait");

@@ -29,7 +29,7 @@ static void
 expect (const guint8 *packet, gsize n, const char *expected)
 {
   guint before = messages;
-  mrgf_observe_state (packet, n);
+  mrgf_log_state ("mrgf-boot-v1 state", packet, n);
   g_assert_cmpuint (messages, ==, before + 1);
   g_assert_cmpstr (line, ==, expected);
 }
