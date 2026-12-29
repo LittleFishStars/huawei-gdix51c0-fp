@@ -33,9 +33,29 @@ early_unused_bus() {
 }
 early_unused_bus || exit 0
 
-# Require a single poweroff request in the preceding system boot. Missing or
-# ambiguous journals, reboots and failed checks leave the last slot unused.
-previous=$(/usr/bin/journalctl --system --no-pager --quiet --boot=-1 --reverse \
+# Bound journal I/O on the login path. During early startup the boundary is
+# normally in the active file or the last rotation. Never search older files.
+read -r machine < /etc/machine-id || exit 0
+[[ $machine =~ ^[0-9a-f]{32}$ ]] || exit 0
+journal=/var/log/journal/$machine
+[[ -d $journal && ! -L $journal ]] || exit 0
+[[ -f $journal/system.journal && ! -L $journal/system.journal ]] || exit 0
+files=(--file="$journal/system.journal")
+last=
+shopt -s nullglob
+for part in "$journal"/system@*.journal; do
+    [[ -f $part && ! -L $part ]] || exit 0
+    if [[ -z $last || $part -nt $last ]]; then
+        last=$part
+    fi
+done
+if [[ -n $last ]]; then
+    files+=(--file="$last")
+fi
+
+# Anchor the offset to this boot. Missing evidence must not select a stale
+# poweroff when the active system journal has not been flushed yet.
+previous=$(/usr/bin/journalctl "${files[@]}" --no-pager --quiet --boot="${boot//-/}-1" --reverse \
     --lines=2 --output=cat --output-fields=UNIT _PID=1 JOB_RESULT=done \
     UNIT=poweroff.target UNIT=reboot.target) || exit 0
 [[ $previous == poweroff.target ]] || exit 0

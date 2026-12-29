@@ -3,6 +3,7 @@
 """Test the on-disk slot and fallback with synthetic boots and no hardware."""
 
 import hashlib
+import os
 import shlex
 import subprocess
 import tempfile
@@ -49,6 +50,12 @@ class Selection(unittest.TestCase):
         self.deadline = self.base / "deadline"
         self.deadline.write_text(f"{int(time.time()) + 600}\n")
         (self.base / "initial").write_text(INITIAL + "\n")
+        self.machine = root / "machine"
+        self.machine.write_text("a" * 32 + "\n")
+        self.logs = root / "logs" / ("a" * 32)
+        self.logs.mkdir(parents=True)
+        self.active = self.logs / "system.journal"
+        self.active.touch()
         self.journal = root / "journal"
         self.journal.write_text("#!/usr/bin/bash\necho poweroff.target\n")
         self.journal.chmod(0o700)
@@ -58,6 +65,8 @@ class Selection(unittest.TestCase):
             "/run/mrgf-fp-status": self.entry.parent,
             "/proc/sys/kernel/random/boot_id": self.boot,
             "/proc/uptime": self.uptime,
+            "/etc/machine-id": self.machine,
+            "/var/log/journal": root / "logs",
             "/sys/class/dmi/id/product_name": self.model,
             "/usr/bin/journalctl": self.journal,
         }
@@ -103,11 +112,42 @@ class Selection(unittest.TestCase):
             self.journal.write_text("#!/usr/bin/bash\n" + case + "\n")
             self.skipped()
 
+    def test_bounded_files_and_current_boot(self):
+        for i, name in enumerate(("system@a", "system@z", "system@b", "user-1000")):
+            part = self.logs / (name + ".journal")
+            part.touch()
+            os.utime(part, (100 + i, 100 + i))
+        args = self.logs / "args"
+        self.journal.write_text(
+            "#!/usr/bin/bash\n"
+            f'printf "%s\\n" "$@" > {shlex.quote(str(args))}\n'
+            "echo poweroff.target\n"
+        )
+        self.select()
+        self.assertEqual(self.entry.resolve(strict=True), self.env)
+        options = args.read_text().splitlines()
+        self.assertEqual(
+            [arg for arg in options if arg.startswith("--file=")],
+            [f"--file={self.active}", f"--file={self.logs}/system@b.journal"],
+        )
+        self.assertIn(f"--boot={BOOT.replace('-', '')}-1", options)
+        self.assertNotIn("--system", options)
+
+    def test_missing_local_journal(self):
+        (self.logs / "system@old.journal").touch()
+        self.active.unlink()
+        self.skipped()
+
+    def test_unexpected_archive(self):
+        (self.logs / "system@bad.journal").symlink_to(self.active)
+        self.skipped()
+
     def test_limits(self):
         for path, value in (
             (self.boot, FIRST),
             (self.boot, INITIAL),
             (self.boot, "not-a-boot"),
+            (self.machine, "../other"),
             (self.uptime, "90.00 0.00"),
             (self.messages, "1"),
             (self.model, "other"),
