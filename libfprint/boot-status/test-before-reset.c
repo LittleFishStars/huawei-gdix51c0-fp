@@ -190,10 +190,10 @@ main (int argc, char **argv)
   if (g_str_equal (mode, "invalid"))
     sim.packet[25] ^= 1;
   sim.silent = g_str_equal (mode, "silent");
-  mrgf_before_reset (bus.fd, bus.irq, bus.offset);
+  mrgf_before_reset (bus.fd, bus.irq, bus.offset, FALSE, NULL);
   g_setenv ("MRGF_BOOT_STATUS", "1", TRUE);
   g_setenv ("MRGF_BOOT_BEFORE_RESET", "1", TRUE);
-  mrgf_before_reset (bus.fd, bus.irq, bus.offset);
+  mrgf_before_reset (bus.fd, bus.irq, bus.offset, TRUE, NULL);
 
   if (g_str_equal (mode, "v1") || g_str_equal (mode, "pre-only"))
     {

@@ -46,7 +46,7 @@ compile_test() {
     cc -std=gnu11 -Wall -Wextra -Werror -Wswitch-enum -O1 -g -fno-omit-frame-pointer \
         -fsanitize=address,undefined -fno-sanitize-recover=all -I"$driver" \
         "$@" src/libfprint/lib/goodix/common/goodix-wire.c \
-        $(pkg-config --cflags glib-2.0 libgpiod) $(pkg-config --libs glib-2.0)
+        $(pkg-config --cflags gio-2.0 libgpiod) $(pkg-config --libs gio-2.0)
 }
 compile_test -o test-status "$here/test-boot-status.c"
 ./test-status
@@ -56,6 +56,7 @@ compile_test -o test-before-reset "$here/test-before-reset.c" \
 for mode in pre-only v1 other late silent invalid valid; do
     ./test-before-reset "$mode"
 done
+python3 -I -S -B "$here/test-version-probe.py" "$driver" "$PWD"
 python3 -I -S -B "$here/test-report.py"
 export CFLAGS="-march=x86-64 -mtune=generic -O2 -pipe -fno-plt -fexceptions -Wp,-D_FORTIFY_SOURCE=3 -Wformat -Werror=format-security -fstack-protector-strong -fstack-clash-protection -fcf-protection -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer -ffile-prefix-map=$PWD=/usr/src/fp-status -flto=auto"
 export CXXFLAGS="$CFLAGS -Wp,-D_GLIBCXX_ASSERTIONS"

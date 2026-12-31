@@ -1,0 +1,600 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+/* Exercise the patched driver's actual boot_probe, its actions and its wrappers.
+ * The simulated sensor serves only status, command ACK and version packets. */
+#include <before-reset.h>
+#include <stdarg.h>
+
+/* Only the fields and libfprint action values used by the extracted function. */
+typedef enum {
+  FPI_DEVICE_ACTION_NONE, FPI_DEVICE_ACTION_PROBE, FPI_DEVICE_ACTION_OPEN,
+  FPI_DEVICE_ACTION_CLOSE, FPI_DEVICE_ACTION_ENROLL, FPI_DEVICE_ACTION_VERIFY,
+  FPI_DEVICE_ACTION_IDENTIFY, FPI_DEVICE_ACTION_CAPTURE, FPI_DEVICE_ACTION_LIST,
+  FPI_DEVICE_ACTION_DELETE, FPI_DEVICE_ACTION_CLEAR_STORAGE
+} FpiDeviceAction;
+
+typedef struct {
+  int spi_fd;
+  struct gpiod_line_request *irq_req;
+  struct gpiod_edge_event_buffer *irq_events;
+  struct gpiod_chip *gpio_chip;
+  guint irq_offset, reset_offset;
+  GCancellable *action_cancellable;
+  FpiDeviceAction action;
+  gpointer listener;
+  guint8 tls;
+  gboolean tls_ready, session_desynced;
+} FakeDevice;
+
+#define FP_DEVICE(obj) (obj)
+#define fp_dbg(...) ((void) 0)
+
+typedef struct {
+  FakeDevice *dev;
+  int spi_fd;
+  struct gpiod_line_request *irq_req;
+  struct gpiod_edge_event_buffer *irq_events;
+  guint irq_offset;
+} FakeBus;
+
+typedef enum {
+  OK, UNKNOWN_MODEL, LATE, PRE_EMPTY, PRE_NO_FLAG, PRE_NO_COUNT, STATE_LOST,
+  PRE_BAD_SUM, PRE_NEW_LAYOUT, POST_BAD_SUM, POST_NEW_LAYOUT, STILL_HIGH,
+  VERSION_STILL_HIGH, POST_BUSY, DEADLINE_AT_POST,
+  BUSY_INITIAL, BUSY_AFTER_HEADER, SHORT_WRITE, NO_ACK, SHORT_ACK, IRQ_LOST,
+  ACK_OUTER_SIZE, ACK_OUTER_TYPE, ACK_BAD_SUM, ACK_WRONG_CMD, ACK_ECHO, ACK_FLAGS,
+  VERSION_SIZE, VERSION_BAD_SUM, VERSION_CMD, VERSION_FAMILY, VERSION_DIGIT,
+  VERSION_NUL, DIFFERENT_VERSION, POST_SHORT_READ, DEADLINE_AT_ACK,
+  CANCEL_INITIAL, CANCEL_AT_ACK, CANCEL_AFTER_VERSION, CANCEL_D5,
+  CLEANUP_FIRST, CLEANUP_NO_GPIO, V1_CLEANUP, V2_CLEANUP,
+  RESET_FAIL, RISE_FAIL, FALL_FAIL, D5_FAIL
+} Fault;
+
+typedef struct {
+  const char *name;
+  FpiDeviceAction action;
+  Fault fault;
+  guint writes, reads;
+  const char *pre, *version, *after;
+} Case;
+
+#define COUNTERS " pov_count=3 cleared=0 wake_fp=0 wake_ec=0 captures=0"
+#define HAS_DATA "v4 pov_valid=1 available=2" COUNTERS
+#define EMPTY "v4 pov_valid=0 available=0" COUNTERS
+#define VERIFY FPI_DEVICE_ACTION_VERIFY
+#define IDENTIFY FPI_DEVICE_ACTION_IDENTIFY
+
+static const Case cases[] = {
+  { "retained", VERIFY, OK, 12, 8, HAS_DATA, "ok", HAS_DATA },
+  { "lost", IDENTIFY, STATE_LOST, 12, 8, HAS_DATA, "ok", EMPTY },
+  { "other-five-digits", VERIFY, DIFFERENT_VERSION, 12, 8, HAS_DATA, "ok", HAS_DATA },
+  { "empty", VERIFY, PRE_EMPTY, 4, 2, EMPTY, NULL, NULL },
+  { "no-valid-flag", VERIFY, PRE_NO_FLAG, 4, 2, "v4 pov_valid=0 available=2" COUNTERS, NULL, NULL },
+  { "no-available-frames", VERIFY, PRE_NO_COUNT, 4, 2, "v4 pov_valid=1 available=0" COUNTERS, NULL, NULL },
+  { "bad-pre-checksum", VERIFY, PRE_BAD_SUM, 4, 2, "invalid", NULL, NULL },
+  { "unsupported-pre-layout", VERIFY, PRE_NEW_LAYOUT, 4, 2, "unsupported version=5", NULL, NULL },
+  { "busy-initial", VERIFY, BUSY_INITIAL, 0, 0, "busy", NULL, NULL },
+  { "busy-after-version-command-header", VERIFY, BUSY_AFTER_HEADER, 7, 2, HAS_DATA, "busy", NULL },
+  { "short-version-command-write", VERIFY, SHORT_WRITE, 8, 2, HAS_DATA, "io", NULL },
+  { "pre-irq-never-falls", VERIFY, STILL_HIGH, 4, 2, HAS_DATA, "timeout", NULL },
+  { "version-irq-never-falls", VERIFY, VERSION_STILL_HIGH, 8, 6, HAS_DATA, "timeout", NULL },
+  { "missing-ack", VERIFY, NO_ACK, 8, 2, HAS_DATA, "timeout", NULL },
+  { "short-ack", VERIFY, SHORT_ACK, 8, 4, HAS_DATA, "io", NULL },
+  { "irq-falls-between-ack-and-version", VERIFY, IRQ_LOST, 8, 4, HAS_DATA, "invalid", NULL },
+  { "ack-outer-size", VERIFY, ACK_OUTER_SIZE, 8, 3, HAS_DATA, "header", NULL },
+  { "ack-outer-type", VERIFY, ACK_OUTER_TYPE, 8, 3, HAS_DATA, "header", NULL },
+  { "ack-checksum", VERIFY, ACK_BAD_SUM, 8, 4, HAS_DATA, "invalid", NULL },
+  { "ack-command", VERIFY, ACK_WRONG_CMD, 8, 4, HAS_DATA, "invalid", NULL },
+  { "ack-echo", VERIFY, ACK_ECHO, 8, 4, HAS_DATA, "invalid", NULL },
+  { "ack-status", VERIFY, ACK_FLAGS, 8, 4, HAS_DATA, "invalid", NULL },
+  { "version-outer-size", VERIFY, VERSION_SIZE, 8, 5, HAS_DATA, "header", NULL },
+  { "version-checksum", VERIFY, VERSION_BAD_SUM, 8, 6, HAS_DATA, "invalid", NULL },
+  { "version-command", VERIFY, VERSION_CMD, 8, 6, HAS_DATA, "invalid", NULL },
+  { "version-family", VERIFY, VERSION_FAMILY, 8, 6, HAS_DATA, "unsupported", NULL },
+  { "version-digit", VERIFY, VERSION_DIGIT, 8, 6, HAS_DATA, "unsupported", NULL },
+  { "version-terminator", VERIFY, VERSION_NUL, 8, 6, HAS_DATA, "unsupported", NULL },
+  { "bad-second-status", VERIFY, POST_BAD_SUM, 12, 8, HAS_DATA, "ok", "invalid" },
+  { "unsupported-second-status", VERIFY, POST_NEW_LAYOUT, 12, 8, HAS_DATA, "ok", "unsupported version=5" },
+  { "short-second-status", VERIFY, POST_SHORT_READ, 12, 8, HAS_DATA, "ok", "io" },
+  { "busy-before-second-status", VERIFY, POST_BUSY, 8, 6, HAS_DATA, "ok", "busy" },
+  { "shared-200ms-budget", VERIFY, DEADLINE_AT_ACK, 8, 3, HAS_DATA, "timeout", NULL },
+  { "shared-budget-at-second-status", VERIFY, DEADLINE_AT_POST, 12, 7, HAS_DATA, "ok", "timeout" },
+  { "cancelled-initial", VERIFY, CANCEL_INITIAL, 0, 0, "cancelled", NULL, NULL },
+  { "cancelled-during-ack", IDENTIFY, CANCEL_AT_ACK, 8, 3, HAS_DATA, "cancelled", NULL },
+  { "cancelled-after-version", VERIFY, CANCEL_AFTER_VERSION, 8, 6, HAS_DATA, "ok", "cancelled" },
+  { "cancelled-during-d5", VERIFY, CANCEL_D5, 12, 8, HAS_DATA, "ok", HAS_DATA },
+  { "cleanup-reset-before-verify", VERIFY, CLEANUP_FIRST, 0, 0, "operation", NULL, NULL },
+  { "cleanup-without-gpio-before-verify", VERIFY, CLEANUP_NO_GPIO, 12, 8, HAS_DATA, "ok", HAS_DATA },
+  { "v1-cancelled-after-cleanup", VERIFY, V1_CLEANUP, 0, 0, NULL, NULL, NULL },
+  { "v2-cancelled-after-cleanup", VERIFY, V2_CLEANUP, 4, 2, HAS_DATA, NULL, NULL },
+  { "other-model", VERIFY, UNKNOWN_MODEL, 0, 0, "skipped", NULL, NULL },
+  { "uptime-limit", VERIFY, LATE, 0, 0, "skipped", NULL, NULL },
+  { "open", FPI_DEVICE_ACTION_OPEN, OK, 0, 0, "operation", NULL, NULL },
+  { "probe", FPI_DEVICE_ACTION_PROBE, OK, 0, 0, "operation", NULL, NULL },
+  { "enroll", FPI_DEVICE_ACTION_ENROLL, OK, 0, 0, "operation", NULL, NULL },
+  { "capture", FPI_DEVICE_ACTION_CAPTURE, OK, 0, 0, "operation", NULL, NULL },
+  { "idle", FPI_DEVICE_ACTION_NONE, OK, 0, 0, "operation", NULL, NULL },
+  { "reset-error", VERIFY, RESET_FAIL, 12, 8, HAS_DATA, "ok", HAS_DATA },
+  { "rise-error", VERIFY, RISE_FAIL, 12, 8, HAS_DATA, "ok", HAS_DATA },
+  { "fall-error", VERIFY, FALL_FAIL, 12, 8, HAS_DATA, "ok", HAS_DATA },
+  { "d5-error", VERIFY, D5_FAIL, 12, 8, HAS_DATA, "ok", HAS_DATA },
+};
+
+typedef enum { NO_PACKET, PRE_STATE, ACK_PACKET, VERSION_PACKET, POST_STATE } Packet;
+
+static struct {
+  FakeDevice dev;
+  Fault fault;
+  gint64 start, now, release_at;
+  guint writes, reads, polls, model_reads;
+  Packet pending;
+  gboolean read_header, partial_write, version_ok, in_cleanup;
+  GString *normal;
+  GPtrArray *messages;
+} sim;
+
+static FpiDeviceAction
+fpi_device_get_current_action (FakeDevice *dev)
+{
+  g_assert_true (dev == &sim.dev);
+  return dev->action;
+}
+
+int
+__wrap_clock_gettime (clockid_t id, struct timespec *now)
+{
+  g_assert_cmpint (id, ==, CLOCK_BOOTTIME);
+  now->tv_sec = sim.now / G_USEC_PER_SEC;
+  now->tv_nsec = (sim.now % G_USEC_PER_SEC) * 1000;
+  return 0;
+}
+
+gint64
+__wrap_g_get_real_time (void)
+{
+  return 101835999; /* 41835 milliseconds in this minute. */
+}
+
+static void
+normal_step (const char *name)
+{
+  if (sim.normal->len)
+    g_string_append_c (sim.normal, ' ');
+  g_string_append (sim.normal, name);
+}
+
+void
+__wrap_g_usleep (gulong usec)
+{
+  if (sim.normal->len)
+    {
+      g_assert_cmpuint (usec, ==, sim.in_cleanup ? G_USEC_PER_SEC : 200000);
+      normal_step (sim.in_cleanup ? "cleanup-settle" : "settle");
+    }
+  sim.now += usec;
+}
+
+gboolean
+__wrap_g_file_get_contents (const char *path, char **out, gsize *len, GError **error)
+{
+  g_assert_cmpstr (path, ==, "/sys/class/dmi/id/product_name");
+  g_assert_null (len);
+  g_assert_null (error);
+  sim.model_reads++;
+  *out = g_strdup (sim.fault == UNKNOWN_MODEL ? "other\n" : "MRGF-XX\n");
+  return TRUE;
+}
+
+static gboolean
+irq_high (void)
+{
+  if (sim.fault == BUSY_INITIAL || (sim.fault == BUSY_AFTER_HEADER && sim.writes == 7))
+    return TRUE;
+  if (sim.fault == POST_BUSY && sim.version_ok)
+    return TRUE;
+  if ((sim.pending == ACK_PACKET && sim.fault == NO_ACK) ||
+      (sim.pending == VERSION_PACKET && sim.fault == IRQ_LOST))
+    return FALSE;
+  return sim.pending != NO_PACKET || sim.now < sim.release_at;
+}
+
+enum gpiod_line_value
+__wrap_gpiod_line_request_get_value (struct gpiod_line_request *irq, unsigned int offset)
+{
+  g_assert_true (irq == sim.dev.irq_req);
+  g_assert_cmpuint (offset, ==, sim.dev.irq_offset);
+  g_assert_cmpuint (sim.normal->len, ==, 0);
+  g_assert_cmpuint (++sim.polls, <, 400);
+  return irq_high () ? GPIOD_LINE_VALUE_ACTIVE : GPIOD_LINE_VALUE_INACTIVE;
+}
+
+ssize_t
+__wrap_write (int fd, const void *buf, size_t len)
+{
+  static const guint8 nop[] = { 1, 5, 0, 0, 0, 0, 0, 0x88 };
+  static const guint8 state[] = { 0xaf, 6, 0, 0x55, 0x6b, 0xa3, 0, 0, 0x93 };
+  static const guint8 version[] = { 0xa8, 3, 0, 0, 0, 0xff };
+  static const struct { const guint8 *data; gsize size; Packet next; } commands[] = {
+    { nop, sizeof nop, NO_PACKET }, { state, sizeof state, PRE_STATE },
+    { nop, sizeof nop, NO_PACKET }, { version, sizeof version, ACK_PACKET },
+    { nop, sizeof nop, NO_PACKET }, { state, sizeof state, POST_STATE },
+  };
+  guint index = sim.writes / 2;
+
+  g_assert_cmpint (fd, ==, sim.dev.spi_fd);
+  g_assert_cmpuint (sim.normal->len, ==, 0);
+  g_assert_false (irq_high ());
+  g_assert_cmpuint (index, <, G_N_ELEMENTS (commands));
+  if ((sim.writes++ % 2) == 0)
+    {
+      guint8 header[4];
+      goodix_wire_encode_outer_header (0xa0, commands[index].size, header);
+      g_assert_cmpmem (buf, len, header, sizeof header);
+      sim.partial_write = TRUE;
+    }
+  else
+    {
+      g_assert_true (sim.partial_write);
+      g_assert_cmpmem (buf, len, commands[index].data, commands[index].size);
+      if (sim.fault == SHORT_WRITE && sim.writes == 8)
+        return (ssize_t) len - 1;
+      sim.partial_write = FALSE;
+      sim.pending = commands[index].next;
+    }
+  return (ssize_t) len;
+}
+
+static void
+encode_body (Packet packet, guint8 *body, guint size)
+{
+  guint8 data[22] = { [0] = 4, [1] = 1, [2] = 0x32, [16] = 4, [17] = 0x25 };
+  guint8 cmd = 0xae;
+  guint data_size = sizeof data;
+  gboolean damage_checksum = FALSE;
+  if (packet == ACK_PACKET)
+    {
+      cmd = sim.fault == ACK_WRONG_CMD ? 0xb2 : 0xb0;
+      data_size = 2;
+      data[0] = sim.fault == ACK_ECHO ? 0xaf : 0xa8;
+      data[1] = sim.fault == ACK_FLAGS ? 6 : 7;
+      damage_checksum = sim.fault == ACK_BAD_SUM;
+    }
+  else if (packet == VERSION_PACKET)
+    {
+      cmd = sim.fault == VERSION_CMD ? 0xae : 0xa8;
+      memcpy (data, "GF_HC460SEC_APP_14213", sizeof data);
+      if (sim.fault == DIFFERENT_VERSION)
+        memcpy (data + 16, "00002", 5);
+      if (sim.fault == VERSION_FAMILY)
+        data[0] = 'H';
+      if (sim.fault == VERSION_DIGIT)
+        data[20] = 'A';
+      if (sim.fault == VERSION_NUL)
+        data[21] = '!';
+      damage_checksum = sim.fault == VERSION_BAD_SUM;
+    }
+  else
+    {
+      gboolean pre = packet == PRE_STATE;
+      gboolean empty = pre ? sim.fault == PRE_EMPTY : sim.fault == STATE_LOST;
+      if (empty || (pre && sim.fault == PRE_NO_FLAG))
+        data[1] = 0;
+      if (empty || (pre && sim.fault == PRE_NO_COUNT))
+        data[2] = 0x30;
+      if (sim.fault == (pre ? PRE_NEW_LAYOUT : POST_NEW_LAYOUT))
+        data[0] = 5;
+      damage_checksum = sim.fault == (pre ? PRE_BAD_SUM : POST_BAD_SUM);
+    }
+  g_assert_true (goodix_wire_encode_command (cmd, data, data_size, body, size, NULL));
+  if (damage_checksum)
+    body[size - 1] ^= 1;
+}
+
+int
+__wrap_ioctl (int fd, unsigned long request, ...)
+{
+  va_list args;
+  va_start (args, request);
+  struct spi_ioc_transfer *xfer = va_arg (args, struct spi_ioc_transfer *);
+  va_end (args);
+  guint8 *rx = (guint8 *) (uintptr_t) xfer->rx_buf;
+  const guint8 *tx = (const guint8 *) (uintptr_t) xfer->tx_buf;
+  Packet packet = sim.pending;
+  guint size = packet == ACK_PACKET ? 6 : 26;
+
+  g_assert_cmpint (fd, ==, sim.dev.spi_fd);
+  g_assert_cmpuint (request, ==, SPI_IOC_MESSAGE (1));
+  g_assert_cmpuint (sim.normal->len, ==, 0);
+  g_assert_true (packet != NO_PACKET && irq_high ());
+  g_assert_cmpuint (xfer->len, ==, sim.read_header ? size : 4);
+  for (guint i = 0; i < xfer->len; i++)
+    g_assert_cmpuint (tx[i], ==, 0xff);
+  sim.reads++;
+  if (!sim.read_header)
+    {
+      guint8 outer = 0xa0;
+      if (packet == ACK_PACKET && sim.fault == ACK_OUTER_TYPE)
+        outer = 0xb0;
+      if ((packet == ACK_PACKET && sim.fault == ACK_OUTER_SIZE) ||
+          (packet == VERSION_PACKET && sim.fault == VERSION_SIZE))
+        size = 65535;
+      goodix_wire_encode_outer_header (outer, size, rx);
+      sim.read_header = TRUE;
+      if ((packet == ACK_PACKET && sim.fault == DEADLINE_AT_ACK) ||
+          (packet == POST_STATE && sim.fault == DEADLINE_AT_POST))
+        sim.now = sim.start + 200000;
+      if (packet == ACK_PACKET && sim.fault == CANCEL_AT_ACK)
+        g_cancellable_cancel (sim.dev.action_cancellable);
+    }
+  else
+    {
+      encode_body (packet, rx, size);
+      if ((packet == ACK_PACKET && sim.fault == SHORT_ACK) ||
+          (packet == POST_STATE && sim.fault == POST_SHORT_READ))
+        return (int) xfer->len - 1;
+      sim.read_header = FALSE;
+      /* ACK and version share one assertion. Both complete AF and A8
+       * transactions may hold IRQ high briefly after their final byte. */
+      sim.pending = packet == ACK_PACKET ? VERSION_PACKET : NO_PACKET;
+      sim.release_at = sim.now + 3500;
+      if ((packet == PRE_STATE && sim.fault == STILL_HIGH) ||
+          (packet == VERSION_PACKET && sim.fault == VERSION_STILL_HIGH))
+        sim.release_at = G_MAXINT64;
+    }
+  return (int) xfer->len;
+}
+
+/* Once the production code reaches the normal drain, it must recover through
+ * its original GPIO reset. Draining host-side edges does not clear an unread
+ * sensor reply or a partially written command in this model. */
+static void
+fake_irq_drain (struct gpiod_line_request *irq, struct gpiod_edge_event_buffer *events)
+{
+  g_assert_true (irq == sim.dev.irq_req && events == sim.dev.irq_events);
+  if (!sim.normal->len)
+    g_assert_cmpint (sim.now - sim.start, <=, 200000);
+  normal_step ("drain");
+}
+
+static gboolean
+fake_reset_pulse (struct gpiod_chip *chip, guint offset, GError **error)
+{
+  g_assert_true (chip == sim.dev.gpio_chip);
+  g_assert_cmpuint (offset, ==, sim.dev.reset_offset);
+  normal_step ("reset");
+  if (sim.fault == RESET_FAIL)
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED, "test reset");
+      return FALSE;
+    }
+  sim.partial_write = sim.read_header = FALSE;
+  sim.pending = NO_PACKET;
+  sim.release_at = 0;
+  return TRUE;
+}
+
+static gboolean
+fake_irq_wait (struct gpiod_line_request *irq, struct gpiod_edge_event_buffer *events,
+               gboolean high, guint offset, guint timeout, const char *label, GError **error)
+{
+  g_assert_true (irq == sim.dev.irq_req && events == sim.dev.irq_events);
+  g_assert_cmpuint (offset, ==, sim.dev.irq_offset);
+  g_assert_cmpuint (timeout, ==, 3 * G_USEC_PER_SEC);
+  g_assert_cmpstr (label, ==, high ? "boot-rise" : "boot-fall");
+  normal_step (high ? "rise" : "fall");
+  if (sim.fault == (high ? RISE_FAIL : FALL_FAIL))
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT, label);
+      return FALSE;
+    }
+  return TRUE;
+}
+
+static gboolean
+fake_cmd_no_ack (FakeBus *bus, const guint8 *payload, gsize len, const char *label, GError **error)
+{
+  static const guint8 ordinary[] = { 0xd5, 3, 0, 0, 0, 0xd3 };
+  g_assert_true (bus->dev == &sim.dev && bus->irq_req == sim.dev.irq_req);
+  g_assert_true (bus->irq_events == sim.dev.irq_events);
+  g_assert_cmpuint (bus->irq_offset, ==, sim.dev.irq_offset);
+  g_assert_cmpint (bus->spi_fd, ==, sim.dev.spi_fd);
+  g_assert_cmpmem (payload, len, ordinary, sizeof ordinary);
+  g_assert_cmpstr (label, ==, "force-unlock-tls");
+  g_assert_false (sim.partial_write || sim.read_header || sim.pending != NO_PACKET);
+  normal_step ("d5");
+  if (sim.fault == CANCEL_D5)
+    g_cancellable_cancel (sim.dev.action_cancellable);
+  if (sim.fault == D5_FAIL)
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_CLOSED, "test d5");
+      return FALSE;
+    }
+  return TRUE;
+}
+
+static void
+fake_irq_poll_set_fd (int fd)
+{
+  g_assert_cmpint (fd, ==, sim.dev.spi_fd);
+  normal_step ("owner");
+}
+
+/* Every tested cleanup precedes listener and session creation. */
+static void
+fake_listener_free (gpointer listener G_GNUC_UNUSED)
+{
+  g_assert_not_reached ();
+}
+
+static void
+fake_tls_free (gpointer session G_GNUC_UNUSED)
+{
+  g_assert_not_reached ();
+}
+
+#include "real-boot-probe.inc"
+
+static void
+record_message (const char *domain, GLogLevelFlags level, const char *message, gpointer user)
+{
+  (void) domain;
+  (void) user;
+  g_assert_cmpuint (level, ==, G_LOG_LEVEL_MESSAGE);
+  if (sim.in_cleanup)
+    g_assert_cmpstr (sim.normal->str, ==, "owner drain");
+  else
+    g_assert_cmpuint (sim.normal->len, ==, 0);
+  g_ptr_array_add (sim.messages, g_strdup (message));
+  if (!strcmp (message, "mrgf-boot-v3 version=ok"))
+    {
+      sim.version_ok = TRUE;
+      if (sim.fault == CANCEL_AFTER_VERSION)
+        g_cancellable_cancel (sim.dev.action_cancellable);
+    }
+  /* Original transport errors must win when a cancellation is already pending. */
+  if (!strcmp (message, "mrgf-boot-v1 stage=before-reset") &&
+      (sim.fault == RESET_FAIL || sim.fault == RISE_FAIL ||
+       sim.fault == FALL_FAIL || sim.fault == D5_FAIL))
+    g_cancellable_cancel (sim.dev.action_cancellable);
+}
+
+static void
+expect_diagnostics (const Case *test)
+{
+  const char *names[] = { "pre", "version", "after-version" };
+  const char *values[] = { test->pre, test->version, test->after };
+  guint count = 0;
+  for (guint i = 0; i < G_N_ELEMENTS (names); i++)
+    if (values[i])
+      {
+        guint version = test->fault == V2_CLEANUP ? 2 : 3;
+        g_autofree char *expected = g_strdup_printf ("mrgf-boot-v%u %s=%s", version, names[i], values[i]);
+        g_assert_cmpuint (count, <, sim.messages->len);
+        g_assert_cmpstr (g_ptr_array_index (sim.messages, count++), ==, expected);
+      }
+  g_assert_cmpuint (sim.messages->len, ==, count + 1);
+  g_assert_cmpstr (g_ptr_array_index (sim.messages, count), ==, "mrgf-boot-v1 stage=before-reset");
+  g_assert_cmpuint (sim.writes, ==, test->writes);
+  g_assert_cmpuint (sim.reads, ==, test->reads);
+}
+
+static void
+cleanup_before_verify (Fault fault)
+{
+  struct gpiod_chip *chip = sim.dev.gpio_chip;
+  sim.in_cleanup = TRUE;
+  sim.dev.action = FPI_DEVICE_ACTION_OPEN;
+  g_cancellable_cancel (sim.dev.action_cancellable);
+  if (fault == CLEANUP_NO_GPIO)
+    sim.dev.gpio_chip = NULL;
+  RUN_SESSION_DEACTIVATE (&sim.dev);
+  g_assert_cmpstr (sim.normal->str, ==, fault == CLEANUP_NO_GPIO ?
+                   "owner drain" : "owner drain reset cleanup-settle drain");
+  g_assert_cmpuint (sim.messages->len, ==, fault == CLEANUP_FIRST ? 1 : 0);
+  if (fault == CLEANUP_FIRST)
+    g_assert_cmpstr (g_ptr_array_index (sim.messages, 0), ==, "mrgf-boot-v3 pre=operation");
+  g_assert_cmpuint (sim.reads + sim.writes + sim.model_reads, ==, 0);
+  sim.dev.gpio_chip = chip;
+  sim.dev.action = VERIFY;
+  sim.in_cleanup = FALSE;
+  sim.start = sim.now;
+  g_string_truncate (sim.normal, 0);
+  /* Legacy modes deliberately retain a pending cancellation to test their
+   * original return value after D5. The v3 cases start a fresh action. */
+  if (fault != V1_CLEANUP && fault != V2_CLEANUP)
+    g_cancellable_reset (sim.dev.action_cancellable);
+}
+
+static void
+run_case (const Case *test)
+{
+  static const char success_trace[] = "drain reset rise fall settle drain d5";
+  const char *trace = success_trace;
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GCancellable) cancellable = g_cancellable_new ();
+  sim.dev = (FakeDevice) {
+    .spi_fd = 42341, .irq_req = (struct gpiod_line_request *) &sim,
+    .irq_events = (struct gpiod_edge_event_buffer *) &sim.reads,
+    .gpio_chip = (struct gpiod_chip *) &sim.writes, .irq_offset = 53, .reset_offset = 24,
+    .action = test->action, .action_cancellable = cancellable,
+  };
+  sim.start = sim.now = test->fault == LATE ? 90 * G_USEC_PER_SEC : G_USEC_PER_SEC;
+  sim.normal = g_string_new (NULL);
+  sim.messages = g_ptr_array_new_with_free_func (g_free);
+  sim.fault = test->fault;
+  if (test->fault == CANCEL_INITIAL)
+    g_cancellable_cancel (cancellable);
+  g_setenv ("MRGF_BOOT_STATUS", "1", TRUE);
+  if (test->fault == V1_CLEANUP)
+    g_unsetenv ("MRGF_BOOT_BEFORE_RESET");
+  else
+    g_setenv ("MRGF_BOOT_BEFORE_RESET", test->fault == V2_CLEANUP ? "1" : "version", TRUE);
+  guint handler = g_log_set_handler (NULL, G_LOG_LEVEL_MESSAGE, record_message, NULL);
+  if (test->fault == CLEANUP_FIRST || test->fault == CLEANUP_NO_GPIO ||
+      test->fault == V1_CLEANUP || test->fault == V2_CLEANUP)
+    cleanup_before_verify (test->fault);
+  gboolean ok = RUN_BOOT_PROBE (&sim.dev, &error);
+  expect_diagnostics (test);
+  if (test->fault == RESET_FAIL)
+    {
+      trace = "drain reset";
+      g_assert_error (error, G_IO_ERROR, G_IO_ERROR_FAILED);
+    }
+  else if (test->fault == RISE_FAIL || test->fault == FALL_FAIL)
+    {
+      trace = test->fault == RISE_FAIL ? "drain reset rise" : "drain reset rise fall";
+      g_assert_error (error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT);
+    }
+  else if (test->fault == D5_FAIL)
+    g_assert_error (error, G_IO_ERROR, G_IO_ERROR_CLOSED);
+  else if (test->fault == CANCEL_INITIAL || test->fault == CANCEL_AT_ACK ||
+           test->fault == CANCEL_AFTER_VERSION || test->fault == CANCEL_D5)
+    {
+      g_assert_error (error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+      g_assert_true (sim.dev.session_desynced);
+    }
+  else
+    g_assert_no_error (error);
+  g_assert_cmpint (ok, ==, error == NULL);
+  g_assert_cmpstr (sim.normal->str, ==, trace);
+
+  /* Run another verification on the same process and device. */
+  g_clear_error (&error);
+  g_cancellable_reset (cancellable);
+  g_ptr_array_set_size (sim.messages, 0);
+  g_string_truncate (sim.normal, 0);
+  sim.dev.action = VERIFY;
+  sim.fault = OK;
+  sim.start = sim.now;
+  guint model_reads = sim.model_reads, polls = sim.polls;
+  g_assert_true (RUN_BOOT_PROBE (&sim.dev, &error));
+  g_assert_no_error (error);
+  g_assert_cmpstr (sim.normal->str, ==, success_trace);
+  g_assert_cmpuint (sim.messages->len, ==, 1);
+  g_assert_cmpstr (g_ptr_array_index (sim.messages, 0), ==, "mrgf-boot-v1 state=interrupted");
+  g_assert_cmpuint (sim.model_reads, ==, model_reads);
+  g_assert_cmpuint (sim.polls, ==, polls);
+  g_assert_cmpuint (sim.writes, ==, test->writes);
+  g_assert_cmpuint (sim.reads, ==, test->reads);
+  g_log_remove_handler (NULL, handler);
+  g_ptr_array_unref (sim.messages);
+  g_string_free (sim.normal, TRUE);
+}
+
+int
+main (int argc, char **argv)
+{
+  g_assert_cmpint (argc, ==, 2);
+  if (strcmp (argv[1], "--list") == 0)
+    {
+      for (guint i = 0; i < G_N_ELEMENTS (cases); i++)
+        g_print ("%s\n", cases[i].name);
+      return 0;
+    }
+  for (guint i = 0; i < G_N_ELEMENTS (cases); i++)
+    if (strcmp (cases[i].name, argv[1]) == 0)
+      {
+        run_case (&cases[i]);
+        return 0;
+      }
+  g_error ("Unknown test case %s", argv[1]);
+}

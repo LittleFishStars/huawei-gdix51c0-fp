@@ -1,0 +1,145 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+"""Run the patched driver's boot_probe against an in-process simulated bus."""
+
+import argparse
+import json
+import re
+import shlex
+import subprocess
+import tempfile
+from pathlib import Path
+
+
+def extracted_probe(driver):
+    # The pinned source puts a function's final brace alone in column zero.
+    # Match a definition, never its separate forward declaration.
+    source = driver / (driver.name + ".c")
+    text = source.read_text()
+
+    def definition(name, result, error_parameter):
+        signature = re.compile(
+            rf"^static {result}\n(?P<prefix>\w+)_{name} "
+            rf"\((?P<device>\w+) \*self{error_parameter}\)\n\{{\n.*?^\}}$",
+            re.MULTILINE | re.DOTALL,
+        )
+        matches = list(signature.finditer(text))
+        if len(matches) != 1:
+            raise ValueError(
+                f"Expected one {name} definition in {source}, got {len(matches)}"
+            )
+        return matches[0]
+
+    error_parameter = r",\s*GError\s+\*\*error"
+    boot = definition("boot_probe", "gboolean", error_parameter)
+    cancel = definition("action_check_cancelled", "gboolean", error_parameter)
+    cleanup = definition("session_deactivate", "void", "")
+    body = boot.group()
+    (bus,) = re.findall(r"^  (\w+) bus = \{", body, re.MULTILINE)
+    (timeout,) = set(re.findall(r"\b\w+_BOOT_TIMEOUT_USEC\b", body))
+    (timeout_define,) = re.findall(
+        rf"^#define\s+{timeout}\s+[^\n]+",
+        source.with_suffix(".h").read_text(),
+        re.MULTILINE,
+    )
+    prefix = boot["prefix"]
+    helpers = (
+        "irq_drain",
+        "reset_pulse",
+        "irq_wait",
+        "cmd_no_ack",
+        "irq_poll_set_fd",
+        "listener_free",
+        "tls_free",
+    )
+    aliases = [f"#define {prefix}_{name} fake_{name}" for name in helpers]
+    lines = [
+        f"typedef FakeDevice {boot['device']};",
+        f"typedef FakeBus {bus};",
+        timeout_define,
+        *aliases,
+        f"#define RUN_BOOT_PROBE {prefix}_boot_probe",
+        f"#define RUN_SESSION_DEACTIVATE {prefix}_session_deactivate",
+    ]
+    for match in (cancel, boot, cleanup):
+        start_line = 1 + text.count("\n", 0, match.start())
+        lines.extend((f"#line {start_line} {json.dumps(str(source))}", match.group()))
+    return "\n".join([*lines, ""])
+
+
+def pkg_config(option, *packages):
+    return shlex.split(
+        subprocess.check_output(["pkg-config", option, *packages], text=True)
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "driver", type=Path, help="patched src/libfprint/drivers/<driver> directory"
+    )
+    parser.add_argument(
+        "build", type=Path, help="existing isolated build directory for scratch files"
+    )
+    args = parser.parse_args()
+    driver = args.driver.resolve(strict=True)
+    source = Path(__file__).resolve().with_suffix(".c")
+    wire = driver.parents[1] / "lib/goodix/common/goodix-wire.c"
+    wrappers = (
+        "write",
+        "ioctl",
+        "clock_gettime",
+        "g_get_real_time",
+        "g_usleep",
+        "g_file_get_contents",
+        "gpiod_line_request_get_value",
+    )
+    with tempfile.TemporaryDirectory(
+        prefix="boot-probe-test-", dir=args.build.resolve(strict=True)
+    ) as scratch:
+        directory = Path(scratch)
+        (directory / "real-boot-probe.inc").write_text(extracted_probe(driver))
+        binary = directory / "test-version-probe"
+        subprocess.run(
+            [
+                "cc",
+                "-std=gnu11",
+                "-O1",
+                "-g",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fno-omit-frame-pointer",
+                "-fsanitize=address,undefined",
+                "-fno-sanitize-recover=all",
+                "-I",
+                driver,
+                "-I",
+                directory,
+                *pkg_config("--cflags", "gio-2.0", "libgpiod"),
+                source,
+                wire,
+                *(f"-Wl,--wrap={name}" for name in wrappers),
+                *pkg_config("--libs", "gio-2.0"),
+                "-o",
+                binary,
+            ],
+            check=True,
+        )
+        cases = subprocess.check_output([binary, "--list"], text=True).splitlines()
+        if (
+            not cases
+            or any(not case.strip() for case in cases)
+            or len(cases) != len(set(cases))
+        ):
+            raise ValueError(
+                "The boot_probe test list must be nonempty and have distinct case names"
+            )
+        for case in cases:
+            subprocess.run([binary, case], check=True, cwd=directory, timeout=10)
+        print(
+            f"Patched boot_probe passed {len(cases)} offline cases, each including a second activation."
+        )
+
+
+if __name__ == "__main__":
+    main()

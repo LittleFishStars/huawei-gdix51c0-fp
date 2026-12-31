@@ -8,16 +8,29 @@
  #include "gdix51c0.h"
  #include "../../lib/goodix/chicago/goodix-chicago-calibration.h"
  #include "../../lib/goodix/chicago/goodix-chicago-enrollment.h"
-@@ -689,6 +690,8 @@
+@@ -689,6 +690,11 @@
      .irq_events = self->irq_events,
    };
 
-+  mrgf_before_reset (bus.spi_fd, bus.irq_req, bus.irq_offset);
++  FpiDeviceAction action = fpi_device_get_current_action (bus.dev);
++  mrgf_before_reset (bus.spi_fd, bus.irq_req, bus.irq_offset,
++                     action == FPI_DEVICE_ACTION_VERIFY || action == FPI_DEVICE_ACTION_IDENTIFY,
++                     self->action_cancellable);
 +  mrgf_boot_event (MRGF_RESET, NULL, 0);
    gdix51c0_irq_drain (self->irq_req, self->irq_events);
    if (!gdix51c0_reset_pulse (self->gpio_chip, self->reset_offset, error))
      return FALSE;
-@@ -826,6 +829,7 @@
+@@ -712,7 +718,8 @@
+   static const guint8 d5_payload[] = { 0xd5, 0x03, 0x00, 0x00, 0x00, 0xd3 };
+   return gdix51c0_cmd_no_ack (&bus, d5_payload, sizeof (d5_payload),
+-                           "force-unlock-tls", error);
++                           "force-unlock-tls", error) &&
++         (!mrgf_version_probe_enabled () || !gdix51c0_action_check_cancelled (self, error));
+ }
+
+ static void
+ gdix51c0_debug_mcu_state_resp (const guint8 *buf, gsize len)
+@@ -826,6 +833,7 @@
        fp_warn ("gdix51c0: get-EVK attempt %u/3 failed (%s); hard reset and "
                 "500 ms retry like Windows",
                 evk_attempt, evk_error ? evk_error->message : "?");
@@ -25,7 +38,7 @@
        if (!gdix51c0_reset_pulse (self->gpio_chip, self->reset_offset, error))
          return FALSE;
        g_usleep (500000);
-@@ -869,6 +873,7 @@
+@@ -869,6 +877,7 @@
      if (!mcu_state)
        return FALSE;
 
@@ -33,7 +46,15 @@
      gdix51c0_debug_mcu_state_resp (mcu_state, mcu_state_len);
    }
 
-@@ -3741,6 +3746,7 @@
+@@ -2192,6 +2201,7 @@
+     {
+       g_autoptr(GError) error = NULL;
+
++      mrgf_note_cleanup_reset ();
+       if (!gdix51c0_reset_pulse (self->gpio_chip,
+                                  self->reset_offset,
+                                  &error))
+@@ -3741,6 +3751,7 @@
            return NULL;
          }
 
@@ -41,7 +62,7 @@
        gdix51c0_report_finger_status_on_main (self, FP_FINGER_STATUS_PRESENT);
 
        raw = gdix51c0_capture_image_raw (self, GDIX51C0_CMD_IMAGE_T1, FALSE, &local_error);
-@@ -4090,6 +4096,7 @@
+@@ -4090,6 +4101,7 @@
        goto out;
      }
 

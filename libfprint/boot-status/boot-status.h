@@ -4,9 +4,8 @@
 
 #include "../../lib/goodix/common/goodix-wire.h"
 
-/* Public 22-byte v4 layout for the 0x2504. These are MCU hints only.
- * Never return a result to the authentication path or dump the reply. */
-static void
+/* The return value gates only a follow-up diagnostic query. */
+static gboolean
 mrgf_log_state (const char *label, const guint8 *packet, gsize size)
 {
   const guint8 *data = NULL;
@@ -18,13 +17,13 @@ mrgf_log_state (const char *label, const guint8 *packet, gsize size)
       cmd != 0xae || n != 22)
     {
       g_message ("%s=invalid", label);
-      return;
+      return FALSE;
     }
 
   if (data[0] != 4 || data[16] != 0x04 || data[17] != 0x25)
     {
       g_message ("%s=unsupported version=%u", label, (guint) data[0]);
-      return;
+      return FALSE;
     }
 
   g_message ("%s=v4 pov_valid=%u available=%u pov_count=%u "
@@ -32,6 +31,7 @@ mrgf_log_state (const char *label, const guint8 *packet, gsize size)
              label, data[1] & 1u, data[2] & 15u, (guint) data[2] >> 4,
              (guint) data[12], data[13] & 1u, (data[13] >> 1) & 1u,
              (guint) data[19]);
+  return (data[1] & 1u) != 0 && (data[2] & 15u) != 0;
 }
 
 /* Observe only the first activation in the process. A retry cannot silently

@@ -5,10 +5,15 @@ import argparse
 import json
 import re
 import subprocess
+from itertools import pairwise
 from pathlib import PurePath
 from typing import NamedTuple
 
 PRE = "mrgf-boot-v2 pre="
+V3 = "mrgf-boot-v3 "
+V3_PRE = V3 + "pre="
+VERSION = V3 + "version="
+AFTER_VERSION = V3 + "after-version="
 RESET = "mrgf-boot-v1 stage=before-reset"
 POST = "mrgf-boot-v1 state="
 NIBBLE = r"(?:[0-9]|1[0-5])"
@@ -18,10 +23,14 @@ FIELDS = re.compile(
     rf" cleared={BYTE} wake_fp=[01] wake_ec=[01] captures={BYTE}"
 )
 STATE = rf"(?:invalid|unsupported version={BYTE}|{FIELDS.pattern})"
+V3_STATE = rf"(?:skipped|operation|cancelled|io|busy|timeout|header|{STATE})"
+PROBE_PHASES = (PRE, V3_PRE, VERSION, AFTER_VERSION, RESET, POST)
 STATUS = re.compile(
     rf"mrgf-boot-v1 stage=(?:before-reset|verify-wait|contact)"
     rf"|{POST}(?:interrupted|{STATE})"
     rf"|{PRE}(?:skipped|busy|io|timeout|header|{STATE})"
+    rf"|{V3}(?:pre|after-version)={V3_STATE}"
+    rf"|{VERSION}(?:ok|busy|io|timeout|header|invalid|unsupported|cancelled)"
 )
 GREETER = {
     "presented first frame": "greeter-ready",
@@ -75,14 +84,18 @@ def previous_exit(boot):
     return "unknown"
 
 
+def from_driver(event):
+    return (
+        event.get("_SYSTEMD_UNIT") == "fprintd.service"
+        and event.get("_EXE") == "/usr/lib/fprintd"
+    )
+
+
 def label(event):
     text = event.get("MESSAGE")
     if not isinstance(text, str):
         return None
-    if (
-        event.get("_SYSTEMD_UNIT") == "fprintd.service"
-        and event.get("_EXE") == "/usr/lib/fprintd"
-    ):
+    if from_driver(event):
         match = STATUS.fullmatch(text)
         return match.group() if match else None
     exe = event.get("_EXE")
@@ -91,23 +104,69 @@ def label(event):
     return None
 
 
+def same_instance_in_order(records):
+    first = records[0]
+    return (
+        isinstance(first.pid, str)
+        and re.fullmatch(r"[1-9][0-9]*", first.pid) is not None
+        and isinstance(first.invocation, str)
+        and bool(first.invocation)
+        and all(
+            row.pid == first.pid and row.invocation == first.invocation
+            for row in records
+        )
+        and all(a.stamp <= b.stamp for a, b in pairwise(records))
+    )
+
+
+def version_comparison(records):
+    unknown = "Pre-reset version exchange comparison unknown."
+    if len(records) < 4 or not same_instance_in_order(records):
+        return unknown
+    pre, version, after, reset = records[:4]
+    if not (
+        pre.tag.startswith(V3_PRE)
+        and version.tag == VERSION + "ok"
+        and after.tag.startswith(AFTER_VERSION)
+        and reset.tag == RESET
+    ):
+        return unknown
+    remaining = records[4:]
+    post = None
+    if remaining and remaining[0].tag.startswith(POST):
+        post = FIELDS.fullmatch(remaining[0].tag.removeprefix(POST))
+        remaining = remaining[1:]
+    if any(row.tag.startswith(PROBE_PHASES) for row in remaining):
+        return unknown
+    before = FIELDS.fullmatch(pre.tag.removeprefix(V3_PRE))
+    later = FIELDS.fullmatch(after.tag.removeprefix(AFTER_VERSION))
+    if not before or before[1] != "1" or int(before[2]) == 0 or not later:
+        return unknown
+    comparison_text = (
+        "Before/after version exchange (both before first reset)  "
+        f"pov_valid={before[1]}->{later[1]}  available={before[2]}->{later[2]}\n"
+        "This comparison covers only the stored MCU state across the version exchange."
+    )
+    if post:
+        return (
+            comparison_text
+            + f"\nPost-reset state  pov_valid={post[1]}  available={post[2]}"
+        )
+    return comparison_text + "\nPost-reset state unknown."
+
+
 def comparison(records):
     """Pair exactly one early sequence from this boot, never across a restart."""
+    if any(row.tag.startswith(V3) for row in records):
+        return version_comparison(records)
     unknown = "Pre/post comparison unknown."
     if not any(row.tag.startswith(PRE) for row in records):
         return "Pre-reset state unknown (no pre-reset record)."
     if len(records) < 3:
         return unknown
     before, reset, after = records[:3]
-    pid = before.pid
     if (
-        not isinstance(pid, str)
-        or not re.fullmatch(r"[1-9][0-9]*", pid)
-        or not pid == reset.pid == after.pid
-        or not isinstance(before.invocation, str)
-        or not before.invocation
-        or not before.invocation == reset.invocation == after.invocation
-        or not before.stamp <= reset.stamp <= after.stamp
+        not same_instance_in_order(records[:3])
         or not before.tag.startswith(PRE)
         or reset.tag != RESET
         or not after.tag.startswith(POST)
@@ -129,7 +188,7 @@ def report(boot):
     records = []
     for event in journal(
         boot,
-        "--grep=mrgf-boot-v[12] |startup fingerprint |presented first frame",
+        "--grep=mrgf-boot-v[123] |startup fingerprint |presented first frame",
         "_SYSTEMD_UNIT=fprintd.service",
         "+",
         "_COMM=noctalia-greete",
@@ -138,12 +197,23 @@ def report(boot):
         if not 0 <= stamp <= 120_000_000:
             continue
         tag = label(event)
-        if tag:
+        if tag is None:
+            text = event.get("MESSAGE")
+            if not from_driver(event) or not isinstance(text, str):
+                continue
+            phase = next(
+                (prefix for prefix in PROBE_PHASES if text.startswith(prefix)), None
+            )
+            if phase is None:
+                continue
+            # Keep this attempt in sequence without retaining or printing its contents.
+            tag = phase + "?"
+        else:
             print(f"{stamp / 1_000_000:8.3f}s  {tag}")
-            if tag.startswith("mrgf-boot-"):
-                pid = event.get("_PID")
-                invocation = event.get("_SYSTEMD_INVOCATION_ID")
-                records.append(Observation(stamp, pid, invocation, tag))
+        if tag.startswith("mrgf-boot-"):
+            pid = event.get("_PID")
+            invocation = event.get("_SYSTEMD_INVOCATION_ID")
+            records.append(Observation(stamp, pid, invocation, tag))
     if records:
         print(comparison(records))
     else:
