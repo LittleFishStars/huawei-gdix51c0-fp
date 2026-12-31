@@ -2,13 +2,22 @@
 """Exercise all three versions of the report against invented journal entries."""
 
 import io
+import json
+import os
 import runpy
+import subprocess
+import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-report = runpy.run_path(str(Path(__file__).with_name("report.py")))["report"]
+script = runpy.run_path(str(Path(__file__).with_name("report.py")))
+report = script["report"]
+main = script["main"]
+BOOT = "01234567-89ab-4cde-8fab-0123456789ab"
+BOOT_ID = BOOT.replace("-", "")
+INVOCATION = "fedcba9876543210fedcba9876543210"
 FIELDS = "pov_count=3 cleared=0 wake_fp=1 wake_ec=0 captures=0"
 PRE = f"mrgf-boot-v2 pre=v4 pov_valid=1 available=2 {FIELDS}"
 RESET = "mrgf-boot-v1 stage=before-reset"
@@ -307,6 +316,327 @@ class BootReport(unittest.TestCase):
         )
         for marker in (RESET, PRE, PRE3, VERSION3, AFTER3):
             self.assertRegex(marker, pattern)
+
+
+def selected_rows(*messages):
+    return [
+        dict(event, _BOOT_ID=BOOT_ID, _SYSTEMD_INVOCATION_ID=INVOCATION)
+        for event in sequence(*messages)
+    ]
+
+
+def journal_result(rows=(), code=0):
+    data = b"\n".join(json.dumps(event).encode() for event in rows)
+    return subprocess.CompletedProcess([], code, data, b"")
+
+
+class SelectedReport(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="test-mrgf-report-")
+        self.addCleanup(tmp.cleanup)
+        self.slot = Path(tmp.name) / "state/slot/used"
+        self.boot = self.slot / "boot"
+        self.invocation = self.slot / "invocation"
+        receipt = patch.dict(main.__globals__, SELECTED_SLOT=self.slot)
+        receipt.start()
+        self.addCleanup(receipt.stop)
+        journal = patch("subprocess.run")
+        self.run = journal.start()
+        self.addCleanup(journal.stop)
+
+    def write_receipt(self):
+        self.slot.mkdir(parents=True)
+        self.boot.write_bytes((BOOT + "\n").encode())
+        self.invocation.write_bytes((INVOCATION + "\n").encode())
+
+    def cli(self, *args):
+        with redirect_stdout(io.StringIO()) as output:
+            main(list(args))
+        return output.getvalue()
+
+    def selected(self, *rows, previous=()):
+        self.run.side_effect = [journal_result(previous), journal_result(rows)]
+        return self.cli("--selected")
+
+    def test_selected_command_and_result(self):
+        self.write_receipt()
+        rows = selected_rows(PRE3, VERSION3, AFTER3, RESET, POST)
+        previous = [
+            {
+                "_PID": "1",
+                "_BOOT_ID": "a" * 32,
+                "UNIT": "poweroff.target",
+                "JOB_RESULT": "done",
+            }
+        ]
+        output = self.selected(*rows, previous=previous)
+        self.assertIn(
+            f"Selected boot {BOOT_ID}, fprintd invocation {INVOCATION}", output
+        )
+        self.assertIn("poweroff requested", output)
+        self.assertIn("pov_valid=1->1  available=3->2", output)
+        self.assertIn("Post-reset state  pov_valid=0  available=0", output)
+
+        common = ["/usr/bin/journalctl", "--no-pager", "--quiet"]
+        fields = [
+            "--output=json",
+            "--output-fields=MESSAGE,_EXE,_SYSTEMD_UNIT,UNIT,JOB_RESULT,_PID,_SYSTEMD_INVOCATION_ID,_BOOT_ID",
+        ]
+        previous_cmd, current_cmd = (call.args[0] for call in self.run.call_args_list)
+        self.assertEqual(
+            previous_cmd,
+            [
+                *common,
+                f"--boot={BOOT_ID}-1",
+                *fields,
+                "_PID=1",
+                "UNIT=poweroff.target",
+                "UNIT=reboot.target",
+            ],
+        )
+        self.assertEqual(
+            current_cmd,
+            [
+                *common,
+                f"--boot={BOOT_ID}",
+                *fields,
+                "--grep=mrgf-boot-v[123] |startup fingerprint |presented first frame",
+                "_SYSTEMD_UNIT=fprintd.service",
+                "_EXE=/usr/lib/fprintd",
+                f"_SYSTEMD_INVOCATION_ID={INVOCATION}",
+                "+",
+                "_COMM=noctalia-greete",
+            ],
+        )
+
+    def test_other_boots_and_calls_do_not_supply_or_invalidate_readings(self):
+        self.write_receipt()
+        rows = selected_rows(PRE3, VERSION3, AFTER3, RESET, POST)
+        others = selected_rows(PRE, RESET, POST, PRE3, VERSION3, AFTER3, RESET, POST)
+        greeter = dict(
+            rows[0],
+            MESSAGE="presented first frame PRIVATE",
+            _EXE="/usr/bin/noctalia-greeter",
+            _SYSTEMD_UNIT="greeter.service",
+            _SYSTEMD_INVOCATION_ID="b" * 32,
+        )
+        undated = greeter.copy()
+        del undated["__MONOTONIC_TIMESTAMP"]
+        unidentified = greeter.copy()
+        del unidentified["_BOOT_ID"]
+        output = self.selected(
+            *(dict(event, _BOOT_ID="a" * 32) for event in others),
+            rows[0],
+            *(dict(event, _SYSTEMD_INVOCATION_ID="b" * 32) for event in others),
+            greeter,
+            undated,
+            unidentified,
+            dict(greeter, _BOOT_ID="a" * 32),
+            *rows[1:],
+        )
+        self.assertIn("pov_valid=1->1  available=3->2", output)
+        for marker in (PRE3, VERSION3, AFTER3, RESET, POST, "greeter-ready"):
+            self.assertEqual(output.count(marker), 1)
+        self.assertNotIn(PRE, output)
+        self.assertNotIn("PRIVATE", output)
+
+    def test_required_phase_must_match_all_four_source_fields(self):
+        self.write_receipt()
+        for key, wrong in (
+            ("_BOOT_ID", "a" * 32),
+            ("_SYSTEMD_INVOCATION_ID", "b" * 32),
+            ("_EXE", "/tmp/fprintd"),
+            ("_SYSTEMD_UNIT", "other.service"),
+        ):
+            for value in (None, wrong):
+                for index in range(4):
+                    with self.subTest(key=key, value=value, index=index):
+                        rows = selected_rows(PRE3, VERSION3, AFTER3, RESET, POST)
+                        if value is None:
+                            del rows[index][key]
+                        else:
+                            rows[index][key] = value
+                        output = self.selected(*rows)
+                        self.assertNotIn(rows[index]["MESSAGE"], output)
+                        self.assertNotIn("->", output)
+                        self.assertIn("comparison unknown", output)
+
+    def test_other_invocation_cannot_supply_optional_post(self):
+        self.write_receipt()
+        rows = selected_rows(PRE3, VERSION3, AFTER3, RESET, POST)
+        rows[-1]["_SYSTEMD_INVOCATION_ID"] = "b" * 32
+        output = self.selected(*rows)
+        self.assertIn("pov_valid=1->1  available=3->2", output)
+        self.assertIn("Post-reset state unknown", output)
+        self.assertNotIn(POST, output)
+
+    def test_selected_requires_v3_even_with_complete_v2(self):
+        self.write_receipt()
+        for messages in ((), (RESET, POST), (PRE, RESET, POST)):
+            with self.subTest(messages=messages):
+                output = self.selected(*selected_rows(*messages))
+                self.assertIn("No v3 reading", output)
+                self.assertNotIn("Before/after reset", output)
+                self.assertNotIn("mrgf-boot-v2", output)
+                self.assertNotIn("->", output)
+
+    def test_selected_retains_sequence_and_whitelist_checks(self):
+        self.write_receipt()
+        ordered = (PRE3, VERSION3, AFTER3, RESET, POST)
+        for messages in (
+            (PRE, *ordered),
+            (*ordered, RESET),
+            (VERSION3, PRE3, AFTER3, RESET),
+            (PRE3, VERSION3 + " PRIVATE", AFTER3, RESET),
+            (WAIT, *ordered),
+        ):
+            with self.subTest(messages=messages):
+                output = self.selected(*selected_rows(*messages))
+                self.assertIn("comparison unknown", output)
+                self.assertNotIn("->", output)
+                self.assertNotIn("PRIVATE", output)
+                self.assertNotIn("mrgf-boot-v2", output)
+        for key in ("_PID", "__MONOTONIC_TIMESTAMP"):
+            with self.subTest(missing=key):
+                rows = selected_rows(*ordered)
+                del rows[1][key]
+                output = self.selected(*rows)
+                self.assertIn("unknown", output)
+                self.assertNotIn("->", output)
+
+    def test_trial_absent_unused_and_partly_written(self):
+        self.assertIn("No version trial boot selected", self.cli("--selected"))
+        self.slot.parent.mkdir(parents=True)
+        self.assertIn("No version trial boot selected", self.cli("--selected"))
+        self.slot.mkdir()
+        self.assertIn("receipt incomplete or invalid", self.cli("--selected"))
+        self.invocation.write_bytes((INVOCATION + "\n").encode())
+        self.assertIn("receipt incomplete or invalid", self.cli("--selected"))
+        self.invocation.unlink()
+        self.boot.write_bytes((BOOT + "\n").encode())
+        self.assertIn("receipt incomplete or invalid", self.cli("--selected"))
+        self.run.assert_not_called()
+
+    def test_receipt_ids_are_exact_bytes(self):
+        self.write_receipt()
+        for path, value in (
+            (self.boot, BOOT.encode()),
+            (self.invocation, INVOCATION.encode()),
+        ):
+            for bad in (
+                b"",
+                value[:-1] + b"\n",
+                value,
+                value.upper() + b"\n",
+                value + b"\r\n",
+                b" " + value + b"\n",
+                value + b"\n\n",
+                value + b"\nPRIVATE" * 100,
+                b"\xff" + value[1:] + b"\n",
+                b"--boot=-1\n",
+            ):
+                with self.subTest(name=path.name, bad=bad[:39]):
+                    path.write_bytes(bad)
+                    output = self.cli("--selected")
+                    self.assertIn("receipt incomplete or invalid", output)
+                    self.assertNotIn("PRIVATE", output)
+            path.write_bytes(value + b"\n")
+        self.boot.write_bytes((BOOT_ID + "\n").encode())
+        self.assertIn("receipt incomplete or invalid", self.cli("--selected"))
+        self.run.assert_not_called()
+
+    def test_receipt_requires_regular_files_and_read_access(self):
+        self.write_receipt()
+        open_file = os.open
+        for denied in (self.slot, "boot", "invocation"):
+            with self.subTest(denied=denied):
+
+                def restricted_open(name, *args, denied_path=denied, **kwargs):
+                    if name == denied_path:
+                        raise PermissionError
+                    return open_file(name, *args, **kwargs)
+
+                with patch("os.open", restricted_open):
+                    self.assertIn("Permission required", self.cli("--selected"))
+        alternate = self.slot / "other-boot"
+        self.boot.rename(alternate)
+        self.boot.symlink_to(alternate)
+        self.assertIn("receipt incomplete or invalid", self.cli("--selected"))
+        self.boot.unlink()
+        self.boot.mkdir()
+        self.assertIn("receipt incomplete or invalid", self.cli("--selected"))
+        self.run.assert_not_called()
+
+    def test_expired_journal_produces_unknown_without_retry(self):
+        self.write_receipt()
+        rows = selected_rows(PRE3, VERSION3, AFTER3, RESET, POST)
+        self.run.side_effect = [journal_result(code=1), journal_result(rows, code=1)]
+        output = self.cli("--selected")
+        self.assertIn("previous systemd exit: unknown", output)
+        self.assertIn("No v3 reading", output)
+        self.assertNotIn("->", output)
+        self.assertEqual(self.run.call_count, 2)
+
+    def test_previous_exit_is_independent_of_the_selected_readings(self):
+        self.write_receipt()
+        rows = selected_rows(PRE3, VERSION3, AFTER3, RESET, POST)
+        marker = {
+            "_PID": "1",
+            "_BOOT_ID": "a" * 32,
+            "UNIT": "poweroff.target",
+            "JOB_RESULT": "done",
+        }
+        for previous in (
+            journal_result(code=1),
+            subprocess.TimeoutExpired([], 12),
+            subprocess.CompletedProcess([], 0, b"{partial", b""),
+            journal_result([dict(marker, _BOOT_ID=BOOT_ID), dict(marker, _PID="2")]),
+            journal_result([marker, dict(marker, UNIT="reboot.target")]),
+        ):
+            with self.subTest(previous=previous):
+                self.run.side_effect = [previous, journal_result(rows)]
+                output = self.cli("--selected")
+                self.assertIn("previous systemd exit: unknown", output)
+                self.assertIn("pov_valid=1->1  available=3->2", output)
+
+    def test_incomplete_or_unreadable_selected_journal_stays_unknown(self):
+        self.write_receipt()
+        for current in (
+            PermissionError(),
+            subprocess.TimeoutExpired([], 12),
+            subprocess.CompletedProcess([], 0, b"null", b""),
+            subprocess.CompletedProcess([], 0, b"{partial PRIVATE", b""),
+        ):
+            with self.subTest(current=current):
+                self.run.side_effect = [journal_result(), current]
+                output = self.cli("--selected")
+                self.assertIn("incomplete or unreadable. Result unknown", output)
+                self.assertNotIn("->", output)
+                self.assertNotIn("PRIVATE", output)
+
+    def test_cli_boot_default_offsets_and_mode_conflict(self):
+        for args, current, previous in (
+            ((), "0", "-1"),
+            (("--boot", "-2"), "-2", "-3"),
+        ):
+            with self.subTest(args=args):
+                self.run.reset_mock()
+                self.run.return_value = journal_result()
+                self.assertIn(f"Boot {current},", self.cli(*args))
+                commands = [call.args[0] for call in self.run.call_args_list]
+                self.assertEqual(len(commands), 2)
+                self.assertIn(f"--boot={previous}", commands[0])
+                self.assertIn(f"--boot={current}", commands[1])
+        self.run.reset_mock()
+        for args in (("--boot", "1"), ("--selected", "--boot", "0")):
+            with (
+                self.subTest(args=args),
+                redirect_stderr(io.StringIO()),
+                self.assertRaises(SystemExit) as error,
+            ):
+                self.cli(*args)
+            self.assertEqual(error.exception.code, 2)
+        self.run.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -1,0 +1,466 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: LGPL-2.1-or-later
+"""Run the installed selector text against temporary files and a synthetic journal."""
+
+import fcntl
+import hashlib
+import os
+import shlex
+import stat
+import subprocess
+import tempfile
+import time
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+INITIAL = "11111111-aaaa-bbbb-cccc-111111111111"
+BOOT = "22222222-aaaa-bbbb-cccc-222222222222"
+NEXT = "33333333-aaaa-bbbb-cccc-333333333333"
+INVOCATION = "abcdef0123456789" * 2
+NOW = 1_800_000_000
+DEADLINE = NOW + 7 * 86400
+
+
+def shell(path):
+    return shlex.quote(str(path))
+
+
+def executable(path, body):
+    path.write_text("#!/usr/bin/bash\nset -eu\n" + body + "\n")
+    path.chmod(0o700)
+
+
+class Selection(unittest.TestCase):
+    def setUp(self):
+        session = tempfile.TemporaryDirectory(prefix="mrgf-version-select-")
+        self.addCleanup(session.cleanup)
+        self.root = Path(session.name).resolve(strict=True)
+        self.base = self.root / "base"
+        self.state = self.root / "state"
+        self.slot = self.state / "slot"
+        self.used = self.slot / "used"
+        self.entry = self.root / "run" / "trial.env"
+        self.old = self.root / "legacy" / "trial.env"
+        self.bin = self.root / "bin"
+        for path in (
+            self.base,
+            self.state,
+            self.slot,
+            self.entry.parent,
+            self.old.parent,
+            self.bin,
+        ):
+            path.mkdir(mode=0o700)
+        self.armed = self.state / "armed"
+        self.armed.write_text(f"{INITIAL}\n{DEADLINE}\n")
+        self.boot = self.root / "boot"
+        self.model = self.root / "model"
+        self.clock = self.root / "clock"
+        self.uptime = self.root / "uptime"
+        self.messages = self.root / "messages"
+        self.machine = self.root / "machine"
+        for path, value in (
+            (self.boot, BOOT),
+            (self.model, "MRGF-XX"),
+            (self.clock, str(NOW)),
+            (self.uptime, "89.99 100.42"),
+            (self.messages, "0"),
+            (self.machine, "a" * 32),
+        ):
+            path.write_text(value + "\n")
+        self.logs = self.root / "logs" / ("a" * 32)
+        self.logs.mkdir(parents=True)
+        self.active = self.logs / "system.journal"
+        self.active.touch()
+        self.args = self.root / "journal.args"
+        self.journal_reply()
+
+        self.env = self.base / "library.env"
+        self.env.write_text("SYNTHETIC=1\n")
+        self.library = self.base / "libfprint-2.so.2"
+        self.library.write_bytes(b"synthetic library\n")
+        self.script = self.base / "select.sh"
+        selector = (HERE / "select.sh").read_text()
+        for src, dest in {
+            "/opt/mrgf-fp-version-trial": self.base,
+            "/var/lib/mrgf-fp-version-trial": self.state,
+            "/run/mrgf-fp-version-trial": self.entry.parent,
+            "/run/mrgf-fp-status/trial.env": self.old,
+            "/proc/sys/kernel/random/boot_id": self.boot,
+            "/sys/class/dmi/id/product_name": self.model,
+            "/proc/uptime": self.uptime,
+            "/sys/bus/spi/devices/spi-GDIX51C0:00/statistics/messages": self.messages,
+            "/etc/machine-id": self.machine,
+            "/var/log/journal": self.logs.parent,
+            "/usr/bin/journalctl": self.bin / "journalctl",
+        }.items():
+            self.assertIn(src, selector)
+            selector = selector.replace(src, shell(dest))
+        # Substitute the clock and utility search path only in this fixture copy.
+        self.assertIn("$EPOCHSECONDS", selector)
+        selector = selector.replace("$EPOCHSECONDS", f"$(< {shell(self.clock)})")
+        self.assertIn("PATH=/usr/bin ", selector)
+        selector = selector.replace(
+            "PATH=/usr/bin ", f"PATH={shell(self.bin)}:/usr/bin "
+        )
+        self.assertNotRegex(selector, r"(?<![\w/])/(?:dev|etc|opt|proc|run|sys|var)/")
+        self.script.write_text(selector)
+        self.sums = self.base / "checksums"
+        self.sums.write_text(
+            "".join(
+                f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n"
+                for path in (self.library, self.env, self.script)
+            )
+        )
+
+    def journal_reply(self, body="echo poweroff.target"):
+        executable(
+            self.bin / "journalctl",
+            f'printf "%s\\n" "$@" >> {shell(self.args)}\n' + body,
+        )
+
+    def command(self, invocation):
+        return {
+            "args": ["/usr/bin/bash", "--noprofile", "--norc", self.script],
+            "cwd": self.root,
+            "env": {} if invocation is None else {"INVOCATION_ID": invocation},
+        }
+
+    def select(self, invocation=INVOCATION, timeout=False):
+        command = self.command(invocation)
+        if timeout:
+            command["args"][:0] = ["/usr/bin/timeout", "--kill-after=0.2", "1"]
+        result = subprocess.run(
+            **command,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+            timeout=5,
+        )
+        self.assertEqual(result.returncode, 124 if timeout else 0, result.stderr)
+
+    def skipped(self, invocation=INVOCATION):
+        self.select(invocation)
+        self.assertFalse(os.path.lexists(self.used))
+        self.assertFalse(os.path.lexists(self.entry))
+
+    def spent(self):
+        self.assertTrue(self.used.is_dir())
+        self.assertFalse(os.path.lexists(self.entry))
+        calls = self.args.read_bytes()
+        self.select("0" * 32)
+        self.boot.write_text(NEXT + "\n")
+        self.select("1" * 32)
+        self.assertEqual(self.args.read_bytes(), calls)
+        self.assertFalse(os.path.lexists(self.entry))
+
+    def test_one_slot_across_restarts_and_boots(self):
+        self.select(INVOCATION.upper())
+        self.assertEqual(self.entry.readlink(), self.env)
+        self.assertEqual(self.entry.read_bytes(), self.env.read_bytes())
+        self.assertEqual(stat.S_IMODE(self.used.stat().st_mode), 0o700)
+        for name, value in (("boot", BOOT), ("invocation", INVOCATION)):
+            record = self.used / name
+            self.assertEqual(record.read_text(), value + "\n")
+            self.assertEqual(stat.S_IMODE(record.stat().st_mode), 0o600)
+        self.entry.unlink()  # systemd removes the old environment before the next invocation
+        self.spent()
+        self.assertEqual((self.used / "boot").read_text(), BOOT + "\n")
+        self.assertEqual((self.used / "invocation").read_text(), INVOCATION + "\n")
+        self.assertEqual(self.armed.read_text(), f"{INITIAL}\n{DEADLINE}\n")
+
+    def test_local_journal_bounds_and_pid1_filters(self):
+        for name, stamp in (("system@a", 100), ("system@z", 90), ("user-1000", 110)):
+            part = self.logs / (name + ".journal")
+            part.touch()
+            os.utime(part, (stamp, stamp))
+        self.select()
+        self.assertEqual(self.entry.readlink(), self.env)
+        self.assertCountEqual(
+            self.args.read_text().splitlines(),
+            [
+                f"--file={self.active}",
+                f"--file={self.logs}/system@a.journal",
+                "--no-pager",
+                "--quiet",
+                f"--boot={BOOT.replace('-', '')}-1",
+                "--reverse",
+                "--lines=2",
+                "--output=cat",
+                "--output-fields=UNIT",
+                "_PID=1",
+                "JOB_RESULT=done",
+                "UNIT=poweroff.target",
+                "UNIT=reboot.target",
+            ],
+        )
+
+    def test_reboot_missing_failed_or_ambiguous_shutdown(self):
+        for text, code in (
+            ("reboot.target\n", 0),
+            ("", 0),
+            ("poweroff.target\n", 1),
+            ("poweroff.target\nreboot.target\n", 0),
+            ("poweroff.target\npoweroff.target\n", 0),
+        ):
+            with self.subTest(text=text, code=code):
+                self.journal_reply(f"printf %s {shlex.quote(text)}\nexit {code}")
+                self.skipped()
+
+    def test_arm_is_exactly_two_valid_lines(self):
+        for data in (
+            b"",
+            f"{INITIAL}\n".encode(),
+            f"{INITIAL}\n{DEADLINE}".encode(),
+            f"{INITIAL}\n{DEADLINE}\nextra".encode(),
+            f"{INITIAL}\n{DEADLINE}\0".encode(),
+            f" {INITIAL}\n{DEADLINE}\n".encode(),
+            f"{INITIAL.upper()}\n{DEADLINE}\n".encode(),
+            f"{INITIAL}\n123456789\n".encode(),
+            f"{INITIAL}\n123456789a\n".encode(),
+            f"{INITIAL}\n-123456789\n".encode(),
+            f"{INITIAL}\n{DEADLINE + 1}\n".encode(),
+            f"{INITIAL}\n{NOW}\n".encode(),
+            f"{INITIAL}\n{NOW - 1}\n".encode(),
+        ):
+            with self.subTest(data=data):
+                self.armed.write_bytes(data)
+                self.skipped()
+        self.assertFalse(self.args.exists())
+
+    def test_invocation_is_required(self):
+        for invocation in (None, "", "0" * 31, "0" * 33, "z" * 32, INVOCATION + "\n"):
+            with self.subTest(invocation=invocation):
+                self.skipped(invocation)
+        self.assertFalse(self.args.exists())
+
+    def test_early_ineligible_boot(self):
+        for path, value in (
+            (self.boot, INITIAL),
+            (self.boot, "not-a-boot"),
+            (self.model, "other"),
+            (self.uptime, "90.00 1.00"),
+            (self.uptime, "12x 1.00"),
+            (self.uptime, "18446744073709551616.00 1.00"),
+            (self.messages, "1"),
+            (self.messages, ""),
+            (self.messages, "0 "),
+            (self.machine, "../other"),
+        ):
+            with self.subTest(path=path.name, value=value):
+                original = path.read_bytes()
+                path.write_text(value + "\n")
+                self.skipped()
+                path.write_bytes(original)
+        self.state.chmod(0o755)
+        self.skipped()
+        self.assertFalse(self.args.exists())
+
+    def test_missing_inputs(self):
+        for path in (
+            self.state,
+            self.slot,
+            self.entry.parent,
+            self.armed,
+            self.boot,
+            self.model,
+            self.uptime,
+            self.messages,
+            self.machine,
+            self.active,
+            self.sums,
+            self.env,
+            self.library,
+        ):
+            with self.subTest(path=path.name):
+                saved = path.with_name(path.name + ".missing")
+                path.rename(saved)
+                try:
+                    self.skipped()
+                finally:
+                    saved.rename(path)
+
+    def test_symlinks_in_control_files_or_journal(self):
+        for path in (
+            self.state,
+            self.slot,
+            self.entry.parent,
+            self.armed,
+            self.env,
+            self.sums,
+            self.logs,
+            self.active,
+        ):
+            with self.subTest(path=path.name):
+                saved = path.with_name(path.name + ".saved")
+                path.rename(saved)
+                path.symlink_to(saved)
+                try:
+                    self.skipped()
+                finally:
+                    path.unlink()
+                    saved.rename(path)
+        (self.logs / "system@bad.journal").symlink_to(self.active)
+        self.skipped()
+        self.assertFalse(self.args.exists())
+
+    def test_existing_markers_and_both_environments_are_preserved(self):
+        for path in (self.state / "disabled", self.used, self.entry, self.old):
+            for target in (None, self.env, self.root / "absent"):
+                with self.subTest(path=path, target=target):
+                    if target is None:
+                        path.write_text("keep\n")
+                    else:
+                        path.symlink_to(target)
+                    self.select()
+                    if target is None:
+                        self.assertEqual(path.read_text(), "keep\n")
+                    else:
+                        self.assertEqual(path.readlink(), target)
+                    path.unlink()
+                    self.assertFalse(os.path.lexists(self.used))
+                    self.assertFalse(os.path.lexists(self.entry))
+        self.assertFalse(self.args.exists())
+
+    def test_relative_manifest_checks_library_env_and_selector(self):
+        for path in (self.library, self.env, self.script, self.sums):
+            with self.subTest(path=path.name):
+                original = path.read_bytes()
+                path.write_bytes(original + b": changed\n")
+                self.skipped()
+                path.write_bytes(original)
+        self.select()
+        self.assertEqual(self.entry.readlink(), self.env)
+
+    def test_recheck_after_journal_and_before_reserving(self):
+        for path, value in (
+            (self.clock, str(DEADLINE)),
+            (self.uptime, "90.00 1.00"),
+            (self.messages, "1"),
+        ):
+            with self.subTest(path=path.name):
+                original = path.read_bytes()
+                self.journal_reply(
+                    f"echo {shlex.quote(value)} > {shell(path)}\necho poweroff.target"
+                )
+                self.skipped()
+                path.write_bytes(original)
+        for path in (self.state / "disabled", self.old, self.entry):
+            with self.subTest(path=path):
+                self.journal_reply(f"echo keep > {shell(path)}\necho poweroff.target")
+                self.select()
+                self.assertEqual(path.read_text(), "keep\n")
+                self.assertFalse(os.path.lexists(self.used))
+                path.unlink()
+
+    def test_manager_holds_same_readonly_directory_inode(self):
+        fd = os.open(self.state, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.skipped()
+            self.assertFalse(self.args.exists())
+        finally:
+            os.close(fd)
+        self.select()
+        self.assertEqual(self.entry.readlink(), self.env)
+
+    def test_concurrent_selectors_record_only_the_winner(self):
+        self.journal_reply("IFS= read -r _ || exit 1\necho poweroff.target")
+        with subprocess.Popen(
+            **self.command(INVOCATION), stdin=subprocess.PIPE
+        ) as winner:
+            try:
+                limit = time.monotonic() + 3
+                while not self.args.exists():
+                    self.assertIsNone(winner.poll())
+                    self.assertLess(
+                        time.monotonic(), limit, "winner did not enter journal"
+                    )
+                    time.sleep(0.01)
+                with ThreadPoolExecutor(max_workers=6) as pool:
+                    list(pool.map(self.select, [f"{i:032x}" for i in range(6)]))
+                self.assertFalse(os.path.lexists(self.used))
+            finally:
+                winner.communicate(b"release\n", timeout=3)
+        self.assertEqual(winner.returncode, 0)
+        self.assertEqual(self.entry.readlink(), self.env)
+        self.assertEqual((self.used / "invocation").read_text(), INVOCATION + "\n")
+        self.assertEqual(self.args.read_text().splitlines().count("--quiet"), 1)
+
+    def test_timeout_before_reservation_leaves_one_chance(self):
+        self.journal_reply("exec /usr/bin/sleep 15")
+        self.select(timeout=True)
+        self.assertTrue(self.args.exists())
+        self.assertFalse(os.path.lexists(self.used))
+        self.assertFalse(os.path.lexists(self.entry))
+        self.journal_reply()
+        self.select()
+        self.assertEqual(self.entry.readlink(), self.env)
+
+    def test_failed_mkdir_can_retry(self):
+        shim = self.bin / "mkdir"
+        executable(shim, "exit 1")
+        self.skipped()
+        shim.unlink()
+        self.select()
+        self.assertEqual(self.entry.readlink(), self.env)
+
+    def test_partial_receipt_consumes_reservation(self):
+        executable(
+            self.bin / "mkdir",
+            '/usr/bin/mkdir "$@"\n/usr/bin/mkdir slot/used/invocation',
+        )
+        self.select()
+        self.assertEqual((self.used / "boot").read_text(), BOOT + "\n")
+        self.assertTrue((self.used / "invocation").is_dir())
+        self.spent()
+
+    def test_timeout_after_reservation_consumes_it(self):
+        executable(self.bin / "sync", "exec /usr/bin/sleep 15")
+        self.select(timeout=True)
+        self.assertEqual((self.used / "invocation").read_text(), INVOCATION + "\n")
+        self.spent()
+
+    def test_receipts_and_both_directories_flushed_before_publication(self):
+        flush = self.root / "flush.args"
+        executable(
+            self.bin / "sync",
+            f"[[ ! -e {shell(self.entry)} && ! -L {shell(self.entry)} ]]\n"
+            f'printf "%s\\n" "$@" > {shell(flush)}\nexec /usr/bin/sync "$@"',
+        )
+        self.select()
+        self.assertEqual(self.entry.readlink(), self.env)
+        option, *paths = flush.read_text().splitlines()
+        self.assertEqual(option, "--")
+        self.assertEqual(
+            [self.state / p for p in paths],
+            [self.used / "boot", self.used / "invocation", self.used, self.slot],
+        )
+
+    def test_flush_error_consumes_reservation(self):
+        executable(self.bin / "sync", "exit 1")
+        self.select()
+        self.spent()
+
+    def test_final_bus_check_after_reservation(self):
+        executable(
+            self.bin / "sync", f'/usr/bin/sync "$@"\necho 1 > {shell(self.messages)}'
+        )
+        self.select()
+        self.spent()
+
+    def test_environment_appearing_at_link_is_preserved(self):
+        executable(
+            self.bin / "ln", f'echo keep > {shell(self.entry)}\nexec /usr/bin/ln "$@"'
+        )
+        self.select()
+        self.assertFalse(self.entry.is_symlink())
+        self.assertEqual(self.entry.read_text(), "keep\n")
+        self.entry.unlink()
+        self.spent()
+
+
+if __name__ == "__main__":
+    unittest.main()

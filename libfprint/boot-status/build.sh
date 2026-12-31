@@ -58,6 +58,8 @@ for mode in pre-only v1 other late silent invalid valid; do
 done
 python3 -I -S -B "$here/test-version-probe.py" "$driver" "$PWD"
 python3 -I -S -B "$here/test-report.py"
+python3 -I -S -B "$here/trial/test-select.py"
+python3 -I -S -B "$here/trial/test-manage.py"
 export CFLAGS="-march=x86-64 -mtune=generic -O2 -pipe -fno-plt -fexceptions -Wp,-D_FORTIFY_SOURCE=3 -Wformat -Werror=format-security -fstack-protector-strong -fstack-clash-protection -fcf-protection -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer -ffile-prefix-map=$PWD=/usr/src/fp-status -flto=auto"
 export CXXFLAGS="$CFLAGS -Wp,-D_GLIBCXX_ASSERTIONS"
 export LDFLAGS='-Wl,-O1 -Wl,--sort-common -Wl,--as-needed -Wl,-z,relro -Wl,-z,now -Wl,-z,pack-relative-relocs -flto=auto'

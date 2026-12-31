@@ -15,7 +15,7 @@ bash libfprint/boot-status/build.sh "$work/build"
 
 [构建脚本](build.sh) 校验两份固定版本的源码，应用项目补丁和[观察补丁](observe.patch)，在 `$work/build` 下生成 `libfprint-2.so.2`。脚本不安装库或访问读头。离线重建可将 `FP_ARCHIVES` 设为存放上次构建的 `exact.tar.gz` 和 `source.tar.gz` 的目录绝对路径。
 
-构建会运行[状态解析测试](test-boot-status.c)、[复位前查询测试](test-before-reset.c)、[执行真实启动探测函数的模拟总线测试](test-version-probe.py)、[模拟日志测试](test-report.py)及 Meson 的 `unit-tests`、`data` 套件。测试使用合成报文和模拟时钟。日志测试只需 Python 3.10 及以上版本，可以单独运行。
+构建会运行[状态解析测试](test-boot-status.c)、[复位前查询测试](test-before-reset.c)、[执行真实启动探测函数的模拟总线测试](test-version-probe.py)、[模拟日志测试](test-report.py)、[单次选择测试](trial/test-select.py)、[安装和撤销测试](trial/test-manage.py)及 Meson 的 `unit-tests`、`data` 套件。测试使用合成报文、模拟时钟和临时目录。日志测试只需 Python 3.10 及以上版本，可以单独运行。
 
 ```bash
 python3 -I -S -B libfprint/boot-status/test-report.py
@@ -34,9 +34,40 @@ python3 -I -S -B libfprint/boot-status/test-report.py
 
 v3 要求固件版本命令在同一次高电平中断中返回 6 字节确认和 26 字节版本应答，并核验 `GF_HC460SEC_APP_`、五位十进制版本及末尾 NUL。版本日志只记成功或失败原因。首次复位如果发生在预热、芯片检查、登记或前一个动作的清理期间，本进程的实验即结束。在途操作取消、超时、传输不完整或应答有误，均停止额外查询。取消时，驱动完成正常复位收尾后向上层报告取消。其余诊断错误交回常规初始化。[已知版本应答格式](https://github.com/lexakimov/goodix51c0_spi-reversing/blob/6fbad93d56bce76a84acd630e49eec4cabe11f50/PROTOCOL.md#L248-L291)
 
-## 判读版本查询前后的状态
+## 启用一次 v3 冷启动对照
 
-另行安排一次完整关机实测时，仅为该次早期 `fprintd` 调用选用本分支库和 v3 环境。手指按下电源键后松开，记录是否有第二次触摸。报告命令见下文。结束后撤下该次调用的实验环境，下一次调用使用系统库。服务重启会重置进程内的一次性标志，因此试验次数须由外部启动选择控制。已有 v2 的两次名额均已使用，原选择脚本不会安排 v3。
+已收到本机安装包时，直接执行下面的安装命令。需要自行制包时，先在上面完成构建的同一个 shell 中运行以下三行。[安装包源码](trial/trial.py)
+
+```bash
+dest="$HOME/.local/share/mrgf-fp-trials"
+mkdir -p -- "$dest"
+python3 -I -S -B libfprint/boot-status/trial/trial.py pack "$work/build/libfprint-2.so.2" "$dest/mrgf-v3.pyz"
+```
+
+在本机终端安装。安装器核对库摘要和动态加载路径，只重载 systemd 配置。在确认服务已加载本次配置后，才写入启用记录。
+
+```bash
+sudo /usr/bin/python3 -I -S -B "$HOME/.local/share/mrgf-fp-trials/mrgf-v3.pyz" install
+```
+
+1. 看到 **已就绪** 后，在显示的七天期限内从桌面选择 **关机**。等机器完全关机。
+2. 用已登记的手指按一下电源键，松开后保持读头无接触。等登录界面的自动指纹请求结束，再用密码进入系统。若有第二次触摸，请记下。
+3. 在桌面打开终端读取选中调用的结果。报告按已占用名额的启动标识和服务调用标识定位，稍后查看仍能找到同一组读数。
+
+```bash
+sudo /usr/bin/python3 -I -S -B /opt/mrgf-fp-version-trial/report.py --selected
+```
+
+`status` 显示是否就绪、过期或已占用。需要提前撤销时运行 `disable`，它会撤下实验服务配置，保留占用记录供复查。
+
+```bash
+sudo /usr/bin/python3 -I -S -B "$HOME/.local/share/mrgf-fp-trials/mrgf-v3.pyz" status
+sudo /usr/bin/python3 -I -S -B "$HOME/.local/share/mrgf-fp-trials/mrgf-v3.pyz" disable
+```
+
+[服务配置](trial/75-mrgf-fp-version.conf)给这次实验分配独立的运行目录。[选择脚本](trial/select.sh)要求上一轮明确关机、本次开机未满 90 秒、读头 SPI 消息数为零，且文件通过校验。普通重启、安装所在的这一次启动或缺少关机日志都会跳过。满足条件后，脚本先持久写入名额，再发布实验环境。即使服务重试或实验应答失败，已用名额也会保留。下一次服务调用会选回常规驱动。重复安装保留原截止时间和名额状态。v1/v2 的两次名额已用完。
+
+## 判读版本查询前后的状态
 
 | 同一服务进程在首次硬复位前的记录 | 对下步开发的意义 |
 | --- | --- |
