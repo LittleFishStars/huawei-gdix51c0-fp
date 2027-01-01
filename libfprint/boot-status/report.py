@@ -12,6 +12,7 @@ from pathlib import PurePath
 from typing import NamedTuple
 
 SELECTED_SLOT = "/var/lib/mrgf-fp-version-trial/slot/used"
+PHASES_SLOT = "/var/lib/mrgf-fp-version-phases/slot/used"
 BOOT_RECEIPT = rb"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\n"
 INVOCATION_RECEIPT = rb"[0-9a-f]{32}\n"
 NO_V3_READING = (
@@ -21,7 +22,9 @@ NO_V3_READING = (
 JOURNAL_ERRORS = (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired)
 PRE = "mrgf-boot-v2 pre="
 V3 = "mrgf-boot-v3 "
+BOOT_MARKERS = ("mrgf-boot-v1 ", "mrgf-boot-v2 ", V3)
 V3_PRE = V3 + "pre="
+CHECK = V3 + "check="
 VERSION = V3 + "version="
 AFTER_VERSION = V3 + "after-version="
 RESET = "mrgf-boot-v1 stage=before-reset"
@@ -36,13 +39,34 @@ FIELDS = re.compile(
 )
 STATE = rf"(?:invalid|unsupported version={BYTE}|{FIELDS.pattern})"
 V3_STATE = rf"(?:skipped|operation|cancelled|io|busy|timeout|header|{STATE})"
-INVALID_VERSION = re.compile(rf"{VERSION}(?:invalid|ack-invalid|irq-low|reply-invalid)")
-PROBE_PHASES = (PRE, V3_PRE, VERSION, AFTER_VERSION, RESET, POST)
+PHASE_FAILURES = {
+    "ack-invalid": "The six-byte ACK failed inner decoding or a field check.",
+    "irq-low": "IRQ was sampled low after a valid ACK, before reading the version reply.",
+    "reply-invalid": "The version reply failed inner decoding or a command or length check.",
+}
+VERSION_CHECKS = {
+    "ack-invalid": {
+        "ack-length": "The ACK inner length check failed.",
+        "ack-checksum": "The ACK checksum did not match.",
+        "ack-command": "The ACK command code was unexpected.",
+        "ack-echo": "The ACK did not echo the version command.",
+        "ack-flags": "The ACK flags differed from the expected value.",
+    },
+    "reply-invalid": {
+        "reply-length": "The version reply inner length check failed.",
+        "reply-checksum": "The version reply checksum did not match.",
+        "reply-command": "The version reply carried an unexpected command code.",
+    },
+}
+CHECK_NAMES = "|".join(name for checks in VERSION_CHECKS.values() for name in checks)
+INVALID_VERSION = re.compile(rf"{VERSION}(?:invalid|{'|'.join(PHASE_FAILURES)})")
+PROBE_PHASES = (PRE, V3_PRE, CHECK, VERSION, AFTER_VERSION, RESET, POST)
 STATUS = re.compile(
     rf"{RESET}|{VERIFY_WAIT}|{CONTACT}"
     rf"|{POST}(?:interrupted|{STATE})"
     rf"|{PRE}(?:skipped|busy|io|timeout|header|{STATE})"
     rf"|{V3}(?:pre|after-version)={V3_STATE}"
+    rf"|{CHECK}(?:{CHECK_NAMES})"
     rf"|{VERSION}(?:ok|busy|io|timeout|header|unsupported|cancelled)"
     rf"|{INVALID_VERSION.pattern}"
 )
@@ -75,9 +99,10 @@ def receipt_id(slot, name, pattern):
     return data[:-1].decode("ascii")
 
 
-def selected_receipt():
+def selected_receipt(*, phases=False):
+    path = PHASES_SLOT if phases else SELECTED_SLOT
     try:
-        slot = os.open(SELECTED_SLOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        slot = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except FileNotFoundError:
         return None
     try:
@@ -178,11 +203,16 @@ def same_instance_in_order(records):
     )
 
 
-def version_comparison(records):
+def version_comparison(records, *, phases=False):
     unknown = "Pre-reset version exchange comparison unknown."
+    if phases and any(row.tag == VERSION + "invalid" for row in records):
+        return (
+            "Legacy v3 version=invalid recorded. Attribution to the selected "
+            f"version-phases trial is unsupported.\n{unknown}"
+        )
     if len(records) < 4 or not same_instance_in_order(records):
         return unknown
-    pre, version = records[:2]
+    pre, version, *following = records
     before = FIELDS.fullmatch(pre.tag.removeprefix(V3_PRE))
     if (
         not pre.tag.startswith(V3_PRE)
@@ -191,15 +221,21 @@ def version_comparison(records):
         or int(before[2]) == 0
     ):
         return unknown
+    detail = None
+    if version.tag.startswith(CHECK):
+        name = version.tag.removeprefix(CHECK)
+        version, *following = following
+        checks = VERSION_CHECKS.get(version.tag.removeprefix(VERSION), {})
+        detail = checks.get(name)
+        if detail is None:
+            return unknown
     if version.tag == VERSION + "ok":
-        after, reset = records[2:4]
+        after, reset, *remaining = following
         later = FIELDS.fullmatch(after.tag.removeprefix(AFTER_VERSION))
         if not after.tag.startswith(AFTER_VERSION) or not later:
             return unknown
-        remaining = records[4:]
     elif INVALID_VERSION.fullmatch(version.tag):
-        reset = records[2]
-        remaining = records[3:]
+        reset, *remaining = following
         later = None
     else:
         return unknown
@@ -220,9 +256,12 @@ def version_comparison(records):
         tail = tuple(row.tag for row in remaining)
         if not post or tail not in ((), (VERIFY_WAIT,), (VERIFY_WAIT, CONTACT)):
             return unknown
+        failure = "Version query failed."
+        detail = detail or PHASE_FAILURES.get(version.tag.removeprefix(VERSION))
+        if detail:
+            failure += f" {detail}"
         return (
-            "Version query failed. No after-version recheck was recorded "
-            "before the first reset.\n"
+            f"{failure} No after-version recheck was recorded before the first reset.\n"
             f"{post_text}\n{unknown}"
         )
     return (
@@ -233,10 +272,10 @@ def version_comparison(records):
     )
 
 
-def comparison(records, *, selected=False):
+def comparison(records, *, selected=False, phases=False):
     """Pair exactly one early sequence from this boot, never across a restart."""
     if any(row.tag.startswith(V3) for row in records):
-        return version_comparison(records)
+        return version_comparison(records, phases=phases)
     if selected:
         return NO_V3_READING
     unknown = "Pre/post comparison unknown."
@@ -263,12 +302,14 @@ def comparison(records, *, selected=False):
     )
 
 
-def report(boot, *, invocation=None):
+def report(boot, *, invocation=None, phases=False):
     selected = invocation is not None
     title = f"Boot {boot}"
     driver_filters = ()
     if selected:
         title = f"Selected boot {boot}, fprintd invocation {invocation}"
+        if phases:
+            title += " (version-phases trial)"
         driver_filters = (
             "_EXE=/usr/lib/fprintd",
             f"_SYSTEMD_INVOCATION_ID={invocation}",
@@ -312,7 +353,14 @@ def report(boot, *, invocation=None):
                 (prefix for prefix in PROBE_PHASES if text.startswith(prefix)), None
             )
             if phase is None:
-                continue
+                # Even an unfamiliar marker breaks adjacency between a check and its result.
+                if not (
+                    records
+                    and records[-1].tag.startswith(CHECK)
+                    and text.startswith(BOOT_MARKERS)
+                ):
+                    continue
+                phase = "mrgf-boot-"
             # Keep this attempt in sequence without retaining or printing its contents.
             tag = phase + "?"
         # Other phases still participate in the selected invocation's ordering checks.
@@ -323,32 +371,33 @@ def report(boot, *, invocation=None):
             event_invocation = event.get("_SYSTEMD_INVOCATION_ID")
             records.append(Observation(stamp, pid, event_invocation, tag))
     if selected or records:
-        print(comparison(records, selected=selected))
+        print(comparison(records, selected=selected, phases=phases))
     else:
         print("No early MCU status record visible. Result unknown.")
 
 
-def report_selected():
+def report_selected(*, phases=False):
+    trial = "version-phases trial" if phases else "version trial"
     try:
-        receipt = selected_receipt()
+        receipt = selected_receipt(phases=phases)
     except PermissionError:
         print(
-            "Permission required to read the version trial selection receipt. "
+            f"Permission required to read the {trial} selection receipt. "
             "Result unknown."
         )
         return
     except (OSError, ValueError):
         print(
-            "Version trial selection receipt incomplete or invalid. "
+            f"{trial.capitalize()} selection receipt incomplete or invalid. "
             "No reading. Result unknown."
         )
         return
     if receipt is None:
-        print("No version trial boot selected (trial not installed or slot unused).")
+        print(f"No {trial} boot selected (trial not installed or slot unused).")
         return
     boot, invocation = receipt
     try:
-        report(boot, invocation=invocation)
+        report(boot, invocation=invocation, phases=phases)
     except JOURNAL_ERRORS:
         print(
             "Selected trial journal incomplete or unreadable. Result unknown. "
@@ -359,22 +408,26 @@ def report_selected():
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group()
-    modes.add_argument(
-        "--boot", type=int, default=0, help="0 for current boot, -1 for previous"
-    )
+    modes.add_argument("--boot", type=int, help="0 for current boot, -1 for previous")
     modes.add_argument(
         "--selected",
         action="store_true",
         help="read the recorded one-time version trial",
     )
+    modes.add_argument(
+        "--selected-phases",
+        action="store_true",
+        help="read the recorded one-time version-phases trial",
+    )
     args = parser.parse_args(argv)
-    if args.selected:
-        report_selected()
+    if args.selected or args.selected_phases:
+        report_selected(phases=args.selected_phases)
         return
-    if args.boot > 0:
+    boot = args.boot or 0
+    if boot > 0:
         parser.error("Use zero or a negative boot offset.")
     try:
-        report(args.boot)
+        report(boot)
     except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
         raise SystemExit(
             "Boot report unavailable. Check journal access and boot history."

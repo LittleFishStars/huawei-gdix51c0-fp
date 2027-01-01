@@ -33,6 +33,8 @@ def executable(path, body):
 
 
 class Selection(unittest.TestCase):
+    arguments = ()
+
     def setUp(self):
         session = tempfile.TemporaryDirectory(prefix="mrgf-version-select-")
         self.addCleanup(session.cleanup)
@@ -43,6 +45,10 @@ class Selection(unittest.TestCase):
         self.used = self.slot / "used"
         self.entry = self.root / "run" / "trial.env"
         self.old = self.root / "legacy" / "trial.env"
+        self.v3_state = self.root / "v3-state"
+        self.v3_base = self.root / "v3-base"
+        self.v3_run = self.root / "v3-run"
+        self.v3_drop = self.root / "75-mrgf-fp-version.conf"
         self.bin = self.root / "bin"
         for path in (
             self.base,
@@ -84,9 +90,13 @@ class Selection(unittest.TestCase):
         self.script = self.base / "select.sh"
         selector = (HERE / "select.sh").read_text()
         for src, dest in {
-            "/opt/mrgf-fp-version-trial": self.base,
-            "/var/lib/mrgf-fp-version-trial": self.state,
-            "/run/mrgf-fp-version-trial": self.entry.parent,
+            "/opt/$name": self.base,
+            "/var/lib/$name": self.state,
+            "/run/$name": self.entry.parent,
+            "/opt/mrgf-fp-version-trial": self.v3_base,
+            "/var/lib/mrgf-fp-version-trial": self.v3_state,
+            "/run/mrgf-fp-version-trial": self.v3_run,
+            "/etc/systemd/system/fprintd.service.d/75-mrgf-fp-version.conf": self.v3_drop,
             "/run/mrgf-fp-status/trial.env": self.old,
             "/proc/sys/kernel/random/boot_id": self.boot,
             "/sys/class/dmi/id/product_name": self.model,
@@ -105,7 +115,10 @@ class Selection(unittest.TestCase):
         selector = selector.replace(
             "PATH=/usr/bin ", f"PATH={shell(self.bin)}:/usr/bin "
         )
-        self.assertNotRegex(selector, r"(?<![\w/])/(?:dev|etc|opt|proc|run|sys|var)/")
+        self.assertNotRegex(
+            selector.replace("/dev/fd/$v3_lock", ""),
+            r"(?<![\w/])/(?:dev|etc|opt|proc|run|sys|var)/",
+        )
         self.script.write_text(selector)
         self.sums = self.base / "checksums"
         self.sums.write_text(
@@ -123,7 +136,13 @@ class Selection(unittest.TestCase):
 
     def command(self, invocation):
         return {
-            "args": ["/usr/bin/bash", "--noprofile", "--norc", self.script],
+            "args": [
+                "/usr/bin/bash",
+                "--noprofile",
+                "--norc",
+                self.script,
+                *self.arguments,
+            ],
             "cwd": self.root,
             "env": {} if invocation is None else {"INVOCATION_ID": invocation},
         }
@@ -460,6 +479,130 @@ class Selection(unittest.TestCase):
         self.assertEqual(self.entry.read_text(), "keep\n")
         self.entry.unlink()
         self.spent()
+
+
+class PhaseSelection(Selection):
+    arguments = ("--version-phases",)
+
+    @staticmethod
+    def record(path, text):
+        path.write_text(text + "\n")
+        path.chmod(0o600)
+
+    def v3_claim(self, boot=INITIAL):
+        slot = self.v3_state / "slot"
+        used = slot / "used"
+        for path in (self.v3_state, slot, used):
+            path.mkdir(mode=0o700)
+        self.record(used / "boot", boot)
+        self.record(used / "invocation", "0" * 32)
+        return used
+
+    def test_completed_v3_reservation_from_another_boot(self):
+        used = self.v3_claim()
+        self.select()
+        self.assertEqual(self.entry.readlink(), self.env)
+        self.assertEqual((used / "boot").read_text(), INITIAL + "\n")
+        self.assertEqual((used / "invocation").read_text(), "0" * 32 + "\n")
+
+    def test_disabled_v3_without_reservation(self):
+        self.v3_state.mkdir(mode=0o700)
+        self.record(self.v3_state / "disabled", "disabled")
+        self.select()
+        self.assertEqual(self.entry.readlink(), self.env)
+
+    def test_current_boot_claim_even_after_disable(self):
+        self.v3_claim(BOOT)
+        self.skipped()
+        self.record(self.v3_state / "disabled", "disabled")
+        self.skipped()
+        self.boot.write_text(NEXT + "\n")
+        self.select()
+        self.assertEqual(self.entry.readlink(), self.env)
+
+    def test_v3_setup_incomplete_or_armed(self):
+        for path in (self.v3_drop, self.v3_base, self.v3_run, self.v3_state):
+            with self.subTest(path=path):
+                path.touch()
+                self.skipped()
+                path.unlink()
+                path.symlink_to(self.root / "missing")
+                self.skipped()
+                path.unlink()
+        self.v3_state.mkdir(mode=0o700)
+        (self.v3_state / "slot").mkdir(mode=0o700)
+        self.skipped()
+        self.record(self.v3_state / "armed", f"{INITIAL}\n{DEADLINE}")
+        self.skipped()
+        self.assertFalse(self.args.exists())
+
+    def test_v3_state_lock_or_published_environment(self):
+        self.v3_claim()
+        fd = os.open(self.v3_state, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.skipped()
+        finally:
+            os.close(fd)
+        self.v3_run.mkdir(mode=0o700)
+        entry = self.v3_run / "trial.env"
+        for target in (self.env, self.root / "missing"):
+            entry.symlink_to(target)
+            self.skipped()
+            self.assertEqual(entry.readlink(), target)
+            entry.unlink()
+        entry.touch()
+        self.skipped()
+        self.assertTrue(entry.is_file())
+
+    def test_partial_or_malformed_v3_receipts_even_after_revocation(self):
+        used = self.v3_claim()
+        self.record(self.v3_state / "disabled", "disabled")
+        for path in (used / "boot", used / "invocation"):
+            original = path.read_bytes()
+            path.unlink()
+            self.skipped()
+            for invalid in (b"", original[:-1], original + b"\n", b"?" + original[1:]):
+                path.write_bytes(invalid)
+                path.chmod(0o600)
+                self.skipped()
+            path.write_bytes(original)
+            path.chmod(0o644)
+            self.skipped()
+            path.chmod(0o600)
+        for path in (
+            self.v3_state,
+            used.parent,
+            used,
+            used / "boot",
+            used / "invocation",
+            self.v3_state / "disabled",
+        ):
+            with self.subTest(path=path):
+                saved = path.with_suffix(".saved")
+                path.rename(saved)
+                path.symlink_to(saved)
+                self.skipped()
+                path.unlink()
+                saved.rename(path)
+        self.record(self.v3_state / "disabled", "DISABLED")
+        self.skipped()
+        self.assertFalse(self.args.exists())
+
+    def test_v3_install_appearing_during_journal_wait(self):
+        self.journal_reply(
+            f"mkdir -m700 -- {shell(self.v3_state)}\necho poweroff.target"
+        )
+        self.skipped()
+        self.assertTrue(self.v3_state.is_dir())
+
+    def test_v3_environment_rechecked_with_completed_receipt(self):
+        self.v3_claim()
+        self.v3_run.mkdir(mode=0o700)
+        entry = self.v3_run / "trial.env"
+        self.journal_reply(f"touch {shell(entry)}\necho poweroff.target")
+        self.skipped()
+        self.assertTrue(entry.is_file())
 
 
 if __name__ == "__main__":

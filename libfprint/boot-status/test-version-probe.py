@@ -83,11 +83,17 @@ def run_cases(binary, mode):
             "The boot_probe test list must be nonempty and have distinct case names"
         )
 
-    # For each diagnostic exit, also fail the normal driver's final command.
+    # Cover every field check and the separate IRQ exit with a failing normal command.
     fallback_cases = (
+        "ack-inner-short",
         "ack-checksum",
+        "ack-command",
+        "ack-echo",
+        "ack-status",
         "irq-falls-between-ack-and-version",
+        "version-inner-short",
         "version-checksum",
+        "version-command",
     )
     runs = [(case,) for case in cases]
     runs.extend((case, "--fail-d5") for case in fallback_cases)

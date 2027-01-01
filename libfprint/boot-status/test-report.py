@@ -25,7 +25,9 @@ POST = f"mrgf-boot-v1 state=v4 pov_valid=0 available=0 {FIELDS}"
 WAIT = "mrgf-boot-v1 stage=verify-wait"
 CONTACT = "mrgf-boot-v1 stage=contact"
 PRE3 = f"mrgf-boot-v3 pre=v4 pov_valid=1 available=3 {FIELDS}"
-VERSION3 = "mrgf-boot-v3 version=ok"
+CHECK = "mrgf-boot-v3 check="
+VERSION = "mrgf-boot-v3 version="
+VERSION3 = VERSION + "ok"
 AFTER3 = f"mrgf-boot-v3 after-version=v4 pov_valid=1 available=2 {FIELDS}"
 FAILED_EXCHANGE = (
     PRE3.replace("captures=0", "captures=2"),
@@ -382,9 +384,9 @@ class BootReport(unittest.TestCase):
             self.assertRegex(marker, pattern)
 
 
-def selected_rows(*messages):
+def selected_rows(*messages, boot=BOOT_ID, invocation=INVOCATION):
     return [
-        dict(event, _BOOT_ID=BOOT_ID, _SYSTEMD_INVOCATION_ID=INVOCATION)
+        dict(event, _BOOT_ID=boot, _SYSTEMD_INVOCATION_ID=invocation)
         for event in sequence(*messages)
     ]
 
@@ -394,34 +396,40 @@ def journal_result(rows=(), code=0):
     return subprocess.CompletedProcess([], code, data, b"")
 
 
-class SelectedReport(unittest.TestCase):
+class ReceiptReport(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="test-mrgf-report-")
         self.addCleanup(tmp.cleanup)
         self.slot = Path(tmp.name) / "state/slot/used"
+        self.phases_slot = Path(tmp.name) / "phases/slot/used"
         self.boot = self.slot / "boot"
         self.invocation = self.slot / "invocation"
-        receipt = patch.dict(main.__globals__, SELECTED_SLOT=self.slot)
+        receipt = patch.dict(
+            main.__globals__, SELECTED_SLOT=self.slot, PHASES_SLOT=self.phases_slot
+        )
         receipt.start()
         self.addCleanup(receipt.stop)
         journal = patch("subprocess.run")
         self.run = journal.start()
         self.addCleanup(journal.stop)
 
-    def write_receipt(self):
-        self.slot.mkdir(parents=True)
-        self.boot.write_bytes((BOOT + "\n").encode())
-        self.invocation.write_bytes((INVOCATION + "\n").encode())
+    def write_receipt(self, slot=None, *, boot=BOOT, invocation=INVOCATION):
+        slot = self.slot if slot is None else slot
+        slot.mkdir(parents=True)
+        (slot / "boot").write_bytes((boot + "\n").encode())
+        (slot / "invocation").write_bytes((invocation + "\n").encode())
 
     def cli(self, *args):
         with redirect_stdout(io.StringIO()) as output:
             main(list(args))
         return output.getvalue()
 
-    def selected(self, *rows, previous=()):
+    def selected(self, *rows, previous=(), phases=False):
         self.run.side_effect = [journal_result(previous), journal_result(rows)]
-        return self.cli("--selected")
+        return self.cli("--selected-phases" if phases else "--selected")
 
+
+class SelectedReport(ReceiptReport):
     def test_selected_command_and_result(self):
         self.write_receipt()
         rows = selected_rows(PRE3, VERSION3, AFTER3, RESET, POST)
@@ -714,7 +722,12 @@ class SelectedReport(unittest.TestCase):
                 self.assertIn(f"--boot={previous}", commands[0])
                 self.assertIn(f"--boot={current}", commands[1])
         self.run.reset_mock()
-        for args in (("--boot", "1"), ("--selected", "--boot", "0")):
+        for args in (
+            ("--boot", "1"),
+            ("--selected", "--boot", "0"),
+            ("--selected-phases", "--boot", "0"),
+            ("--selected", "--selected-phases"),
+        ):
             with (
                 self.subTest(args=args),
                 redirect_stderr(io.StringIO()),
@@ -723,6 +736,258 @@ class SelectedReport(unittest.TestCase):
                 self.cli(*args)
             self.assertEqual(error.exception.code, 2)
         self.run.assert_not_called()
+
+
+class PhasesReport(ReceiptReport):
+    def test_separate_receipts_select_their_own_boot_and_invocation(self):
+        self.assertEqual(
+            script["SELECTED_SLOT"], "/var/lib/mrgf-fp-version-trial/slot/used"
+        )
+        self.assertEqual(
+            script["PHASES_SLOT"], "/var/lib/mrgf-fp-version-phases/slot/used"
+        )
+        old_boot = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        old_invocation = "b" * 32
+        self.write_receipt(boot=old_boot, invocation=old_invocation)
+        self.write_receipt(self.phases_slot)
+        old = selected_rows(
+            *FAILED_EXCHANGE, boot=old_boot.replace("-", ""), invocation=old_invocation
+        )
+        current = selected_rows(PRE3, VERSION + "irq-low", RESET, POST)
+        legacy = self.selected(*current, *old)
+        self.assertIn(VERSION + "invalid", legacy)
+        self.assertIn("Version query failed.", legacy)
+        self.assertNotIn("irq-low", legacy)
+        phases = self.selected(*old, *current, phases=True)
+        self.assertIn(VERSION + "irq-low", phases)
+        self.assertNotIn(VERSION + "invalid", phases)
+        self.assertIn("Version query failed.", phases)
+        previous, selected = (call.args[0] for call in self.run.call_args_list[-2:])
+        self.assertIn(f"--boot={BOOT_ID}-1", previous)
+        self.assertIn(f"--boot={BOOT_ID}", selected)
+        self.assertIn(f"_SYSTEMD_INVOCATION_ID={INVOCATION}", selected)
+
+    def test_absent_incomplete_or_inaccessible_phases_receipt_stops_before_journal(
+        self,
+    ):
+        self.write_receipt()
+        flag = "--selected-phases"
+        self.assertIn("No version-phases trial boot selected", self.cli(flag))
+        self.phases_slot.mkdir(parents=True)
+        (self.phases_slot / "boot").write_bytes((BOOT + "\n").encode())
+        self.assertIn("receipt incomplete or invalid", self.cli(flag))
+        (self.phases_slot / "invocation").write_bytes(b"PRIVATE\n")
+        output = self.cli(flag)
+        self.assertIn("receipt incomplete or invalid", output)
+        self.assertNotIn("PRIVATE", output)
+        with patch("os.open", side_effect=PermissionError) as denied:
+            self.assertIn("Permission required", self.cli(flag))
+            self.assertEqual(
+                [c.args[0] for c in denied.call_args_list], [self.phases_slot]
+            )
+        self.run.assert_not_called()
+
+    def test_no_selected_v3_reading_or_journal_access(self):
+        self.write_receipt(self.phases_slot)
+        self.assertIn("No version trial boot selected", self.cli("--selected"))
+        self.run.assert_not_called()
+        for rows in (
+            [],
+            selected_rows(PRE, RESET, POST),
+            selected_rows(PRE3, invocation="c" * 32),
+        ):
+            with self.subTest(rows=rows):
+                output = self.selected(*rows, phases=True)
+                self.assertIn("No v3 reading", output)
+                self.assertIn("Result unknown", output)
+                self.assertNotIn("Version query failed.", output)
+        self.run.reset_mock()
+        self.run.side_effect = [journal_result(), PermissionError()]
+        self.assertIn(
+            "incomplete or unreadable. Result unknown", self.cli("--selected-phases")
+        )
+        self.assertEqual(self.run.call_count, 2)
+
+    def test_legacy_invalid_is_incompatible_with_the_phases_receipt(self):
+        self.write_receipt(self.phases_slot)
+        for messages in (
+            FAILED_EXCHANGE,
+            (VERSION + "invalid",),
+            (PRE3, VERSION3, AFTER3, RESET, POST, VERSION + "invalid"),
+            (PRE3, CHECK + "ack-command", VERSION + "invalid", RESET, POST),
+        ):
+            with self.subTest(messages=messages):
+                output = self.selected(*selected_rows(*messages), phases=True)
+                self.assertIn("Legacy v3 version=invalid", output)
+                self.assertIn("version-phases trial is unsupported", output)
+                self.assertIn("comparison unknown", output)
+                self.assertNotIn("Version query failed.", output)
+                self.assertNotIn("Post-reset state  pov_valid=", output)
+                self.assertNotIn("->", output)
+
+    def test_ok_and_shared_errors_use_the_original_v3_rules(self):
+        self.write_receipt(self.phases_slot)
+        output = self.selected(
+            *selected_rows(PRE3, VERSION3, AFTER3, RESET, POST), phases=True
+        )
+        self.assertIn("pov_valid=1->1  available=3->2", output)
+        self.assertIn("Post-reset state  pov_valid=0  available=0", output)
+        for reason in ("busy", "io", "timeout", "header", "unsupported", "cancelled"):
+            with self.subTest(reason=reason):
+                rows = selected_rows(PRE3, VERSION + reason, RESET, POST)
+                output = self.selected(*rows, phases=True)
+                self.assertIn(VERSION + reason, output)
+                self.assertIn("comparison unknown", output)
+                self.assertNotIn("Version query failed.", output)
+                self.assertNotIn("Legacy v3", output)
+        rows = selected_rows(
+            PRE3, VERSION3, "mrgf-boot-v3 after-version=invalid", RESET
+        )
+        output = self.selected(*rows, phases=True)
+        self.assertIn("comparison unknown", output)
+        self.assertNotIn("Legacy v3", output)
+
+    def test_coarse_reasons_without_a_check_keep_the_post_reset_reading(self):
+        self.write_receipt(self.phases_slot)
+        for reason, detail in (
+            ("ack-invalid", "six-byte ACK failed inner decoding or a field check"),
+            ("irq-low", "IRQ was sampled low after a valid ACK"),
+            (
+                "reply-invalid",
+                "version reply failed inner decoding or a command or length check",
+            ),
+        ):
+            with self.subTest(reason=reason):
+                rows = selected_rows(PRE3, VERSION + reason, RESET, POST, WAIT, CONTACT)
+                output = self.selected(*rows, phases=True)
+                self.assertIn(detail, output)
+                self.assertIn(
+                    "No after-version recheck was recorded before the first reset.",
+                    output,
+                )
+                self.assertIn("Post-reset state  pov_valid=0  available=0", output)
+                self.assertIn("comparison unknown", output)
+                self.assertNotIn(CHECK, output)
+                self.assertNotIn("->", output)
+
+    def test_each_check_explains_its_own_failure(self):
+        self.write_receipt(self.phases_slot)
+        for phase, check, detail in (
+            ("ack-invalid", "ack-length", "ACK inner length check failed"),
+            ("ack-invalid", "ack-checksum", "ACK checksum did not match"),
+            ("ack-invalid", "ack-command", "ACK command code was unexpected"),
+            ("ack-invalid", "ack-echo", "ACK did not echo the version command"),
+            ("ack-invalid", "ack-flags", "ACK flags differed"),
+            (
+                "reply-invalid",
+                "reply-length",
+                "version reply inner length check failed",
+            ),
+            ("reply-invalid", "reply-checksum", "version reply checksum did not match"),
+            (
+                "reply-invalid",
+                "reply-command",
+                "version reply carried an unexpected command",
+            ),
+        ):
+            with self.subTest(phase=phase, check=check):
+                rows = selected_rows(PRE3, CHECK + check, VERSION + phase, RESET, POST)
+                output = self.selected(*rows, phases=True)
+                self.assertIn(CHECK + check, output)
+                self.assertIn(VERSION + phase, output)
+                self.assertIn(detail, output)
+                self.assertIn("Version query failed.", output)
+                self.assertIn("Post-reset state  pov_valid=0  available=0", output)
+                self.assertIn("comparison unknown", output)
+                self.assertNotIn("->", output)
+
+    def test_conflicting_duplicate_missing_or_out_of_order_checks_stay_unknown(self):
+        self.write_receipt(self.phases_slot)
+        check = CHECK + "ack-checksum"
+        failure = VERSION + "ack-invalid"
+        for middle in (
+            (check, VERSION + "reply-invalid"),
+            (CHECK + "reply-length", failure),
+            (check, VERSION + "irq-low"),
+            (check, VERSION3, AFTER3),
+            (check, VERSION + "timeout"),
+            (check,),
+            (failure, check),
+            (check, WAIT, failure),
+            (check, check, failure),
+            (check, failure, failure),
+            (check, failure, check),
+            (CHECK + "ack-checksum PRIVATE", failure),
+        ):
+            with self.subTest(middle=middle):
+                rows = selected_rows(PRE3, *middle, RESET, POST)
+                output = self.selected(*rows, phases=True)
+                self.assertIn("comparison unknown", output)
+                self.assertNotIn("Version query failed.", output)
+                self.assertNotIn("checksum did not match", output)
+                self.assertNotIn("Post-reset state  pov_valid=", output)
+                self.assertNotIn("PRIVATE", output)
+
+    def test_unrecognized_driver_markers_interrupt_check_pairing(self):
+        self.write_receipt(self.phases_slot)
+        for marker_version in (1, 2, 3):
+            with self.subTest(marker_version=marker_version):
+                pre, check, unknown, coarse, reset, post = selected_rows(
+                    PRE3,
+                    CHECK + "ack-flags",
+                    f"mrgf-boot-v{marker_version} unknown=PRIVATE",
+                    VERSION + "ack-invalid",
+                    RESET,
+                    POST,
+                )
+                rows = (pre, check, unknown, coarse, reset, post)
+                output = self.selected(*rows, phases=True)
+                self.assertIn("comparison unknown", output)
+                self.assertNotIn("Version query failed.", output)
+                self.assertNotIn("ACK flags differed", output)
+                self.assertNotIn("PRIVATE", output)
+                plain = self.selected(pre, unknown, coarse, reset, post, phases=True)
+                self.assertIn("six-byte ACK failed", plain)
+                self.assertNotIn("PRIVATE", plain)
+                for foreign in (
+                    dict(unknown, _EXE="/tmp/fprintd"),
+                    dict(unknown, _SYSTEMD_INVOCATION_ID="b" * 32),
+                ):
+                    output = self.selected(
+                        pre, check, foreign, coarse, reset, post, phases=True
+                    )
+                    self.assertIn("ACK flags differed", output)
+                    self.assertNotIn("PRIVATE", output)
+
+    def test_other_sources_cannot_supply_a_check_or_its_coarse_result(self):
+        self.write_receipt(self.phases_slot)
+        pre, check, coarse, reset, post = selected_rows(
+            PRE3, CHECK + "ack-echo", VERSION + "ack-invalid", RESET, POST
+        )
+        for field, value in (
+            ("_BOOT_ID", "d" * 32),
+            ("_SYSTEMD_INVOCATION_ID", "b" * 32),
+            ("_EXE", "/tmp/fprintd"),
+            ("_SYSTEMD_UNIT", "other.service"),
+        ):
+            with self.subTest(field=field):
+                rows = [pre, dict(check, **{field: value}), coarse, reset, post]
+                output = self.selected(*rows, phases=True)
+                self.assertIn(
+                    "six-byte ACK failed inner decoding or a field check", output
+                )
+                self.assertNotIn(CHECK, output)
+                rows = [pre, check, dict(coarse, **{field: value}), reset, post]
+                output = self.selected(*rows, phases=True)
+                self.assertIn("comparison unknown", output)
+                self.assertNotIn("Version query failed.", output)
+                self.assertNotIn("did not echo", output)
+        for bad in (dict(check, _PID="122"), dict(check, __MONOTONIC_TIMESTAMP="0")):
+            with self.subTest(bad=bad):
+                output = self.selected(pre, bad, coarse, reset, post, phases=True)
+                self.assertIn("comparison unknown", output)
+                self.assertNotIn("Version query failed.", output)
+                self.assertNotIn("did not echo", output)
 
 
 if __name__ == "__main__":

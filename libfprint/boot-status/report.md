@@ -90,14 +90,20 @@ v3 在另一轮完整关机后运行。上一启动有一条 `poweroff.target` �
 
 按交付源码，驱动已发出版本请求，核对了第一份回复的外层类型和长度，并读满了随后的 6 字节。此后有三条路径会返回 `version=invalid`。可能是这 6 字节未通过确认包的内层解析或字段校验，可能是确认包通过检查后采样到中断线已拉低，也可能是后续版本回复未通过内层解析或命令、长度校验。首次读数与 `invalid` 之间没有其他驱动日志可区分这三处。[交付版版本查询实现](https://github.com/LittleFishStars/huawei-gdix51c0-fp/blob/99598c0c2cc46e9580035dc3f29689952d0e41f9/libfprint/boot-status/before-reset.h#L138-L241)
 
-可选诊断构建在原来的三个判断位置分别记 `ack-invalid`、`irq-low`、`reply-invalid`。这些标签仅经过离线验证。[版本查询实现](before-reset.h) · [实验条件和判据](README.md#判读版本查询前后的状态)
+冷探测从 `pre` 到读完确认包，固定延时合计至少 33.5 毫秒。如果继续读完版本回复，固定延时至少 35.0 毫秒。实测间隔 38.601 毫秒容得下三条路径。该次调用在 `pre`、`invalid`、复位标记和后续状态四个相邻观察点之间均无额外的日志。[冷探测的读写与固定延时](before-reset.h)
+
+常规初始化也发送 `A8` 查询。它解析外层报头、读出声明的内容，在确认包和版本回复上分别要求非空且首字节为 `B0`、`A8`，读完回复后再等待中断线拉低。冷探测另要求 6 / 26 字节、内层校验、回显与标志、版本格式，并在两包之间额外采样一次中断线。常规查询随后成功，只能说明复位后的常规条件得到满足。[常规查询入口](https://github.com/snikulin/libfprint-goodix-spi/blob/ddd4843bc4978c5d77f6d1ae49cce4ddad718de4/drivers/gdix51c0/gdix51c0.c#L763-L804) · [确认包](https://github.com/snikulin/libfprint-goodix-spi/blob/ddd4843bc4978c5d77f6d1ae49cce4ddad718de4/drivers/gdix51c0/gdix51c0-proto.c#L937-L956) · [版本回复和中断](https://github.com/snikulin/libfprint-goodix-spi/blob/ddd4843bc4978c5d77f6d1ae49cce4ddad718de4/drivers/gdix51c0/gdix51c0-proto.c#L1174-L1198)
+
+细分诊断构建在原来的三个判断位置分别记 `ack-invalid`、`irq-low`、`reply-invalid`。两处包错误还会记录首个未通过的检查项。新读数只说明新一次启动的版本往返，前一次的 `invalid` 保留原有解释。[独立诊断包](README.md#启用一次细分诊断) · [判读检查项](README.md#解读记录)
 
 如果复位前的复查将来能读到可用帧，下一处需验证的是它们能否保留到正常会话就绪并交给驱动。现有 Linux 实时采集入口还会记录在场手指、重拍和抬手。要验证单按登录，需要让匹配器处理来源可关联至本次启动的合格帧，并用已登记与未登记手指对照。
 
 ### 离线复现
 
-交付的 v3 库在 Arch Linux x86_64、GCC 16.2.1、Meson 1.13.1 下用固定归档构建，SHA-256 为 `dbfaf0cbcd3c57bf4124cdc3010bc2feeae42075fa306a324dad07f0e3a72809`。本次默认构建与实机已安装的 v3 库逐字节一致。v2、v3 两版的 92 个导出符号和 13 项动态依赖逐项一致。
+在 Arch Linux x86_64、GCC 16.2.1、Meson 1.13.1 下用固定归档重建，默认库与实机已安装的 v3 逐字节一致，SHA-256 为 `dbfaf0cbcd3c57bf4124cdc3010bc2feeae42075fa306a324dad07f0e3a72809`。两个独立目录生成的细分诊断库也逐字节一致，SHA-256 为 `fd2dc74eb3bcdcb3ca70bea52a134359dbe85d84a614e77dbafcc911e9131619`。常规库、默认库和细分库的 SONAME、92 个导出符号和 13 项动态依赖相同。[构建入口](build.sh)
 
-两种构建模式各通过 55 个模拟总线场景和 3 个额外的常规初始化失败场景，每个场景都执行两次 `boot_probe`。其中一例直接使用公开记录中的 6 字节确认和 26 字节版本回复。模拟总线上的 IRQ 电平由测试设定，公开报文样例未记录它的实际变化。[模拟测试](test-version-probe.c) · [公开版本报文](https://github.com/lexakimov/goodix51c0_spi-reversing/blob/6fbad93d56bce76a84acd630e49eec4cabe11f50/PROTOCOL.md#L248-L291)
+两种模式各通过 72 个模拟总线场景和 9 个叠加常规初始化错误的场景，每个场景都执行两次 `boot_probe`。测试核对包错误出现时每次 GPIO 读取、SPI 传输和延时的顺序，并区分内层声明长度错误和物理短读。其中一例直接使用公开记录中的 6 字节确认和 26 字节版本回复。模拟总线上的 IRQ 电平由测试设定，公开报文样例未记录它的实际变化。[模拟测试](test-version-probe.c) · [公开版本报文](https://github.com/lexakimov/goodix51c0_spi-reversing/blob/6fbad93d56bce76a84acd630e49eec4cabe11f50/PROTOCOL.md#L248-L291)
 
-30 项报告测试与 19 项 Meson 测试通过。新旧报告读取本次日志时列出的五条驱动记录完全相同，新版单列了复位后的 `pov_valid=0 available=0`。上游监听器在基线和两种构建中都有同一处编译警告，提示忽略 `read` 的返回值。[报告测试](test-report.py)
+两个整库构建均通过 40 项报告测试与 19 项 Meson 测试。新旧报告读取上次实机日志时列出的五条驱动记录完全相同，新版单列了复位后的 `pov_valid=0 available=0`。上游监听器在基线和两种构建中都有同一处编译警告，提示忽略 `read` 的返回值。[报告测试](test-report.py)
+
+最终部署代码通过 50 项选择测试和 20 项管理与制包测试。重复制得的细分安装包逐字节一致，本次本机包的 SHA-256 为 `c4bf39a2db733f32e1bdd9aa8f04abb8cc52e104f2ec45fed1f7bf1796a10862`。在隔离挂载中执行已交付原包和此包的安装、状态和撤销命令，用模拟的启动标识与日志运行两个选择脚本。两次演练分别先撤销新包、先撤销旧包，两个回执都保留。系统自带的 `systemd-analyze verify` 解析了合并配置，动态加载器在选中实验和回退时分别解析到细分库、常规库。细分版的真实冷启动读数仍待采集。[选择测试](trial/test-select.py) · [管理与制包测试](trial/test-manage.py)

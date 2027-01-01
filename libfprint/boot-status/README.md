@@ -4,6 +4,8 @@
 
 实验要判断读头在一次**成功的版本查询之后、硬复位之前**是否仍报告开机采集可用。此次实机记录没有给出这个观察点。实验默认关闭，只接收状态、版本确认和版本应答。指纹图像仍由现有驱动在实时触摸后采集和比对。
 
+已有 v3 实测结果的机器可用[独立的细分诊断包](#启用一次细分诊断)再观察一次。它在版本查询失败时记录具体检查项，供下一轮修改驱动时定位。
+
 ## 构建和检查
 
 在 Arch Linux x86_64 上按 [PKGBUILD](../PKGBUILD) 准备构建和测试依赖，另需 Git、curl、GNU patch、GCC 及其 ASan 和 UBSan 运行库。用普通用户从仓库根目录运行，输出目录须尚未创建。
@@ -15,7 +17,7 @@ bash libfprint/boot-status/build.sh "$work/build"
 
 [构建脚本](build.sh) 校验两份固定版本的源码，应用项目补丁和[观察补丁](observe.patch)，在 `$work/build` 下生成 `libfprint-2.so.2`。脚本不安装库或访问读头。离线重建可将 `FP_ARCHIVES` 设为存放上次构建的 `exact.tar.gz` 和 `source.tar.gz` 的目录绝对路径。
 
-需要区分 `version=invalid` 的三个来源时，可在同一个 shell 生成单独的诊断库。它使用相同的读写顺序、预算和校验条件。一次性安装包只接受默认 v3 库的固定摘要。
+在同一个 shell 可以生成细分诊断库。两种构建执行相同的设备读写，使用相同的等待预算和校验条件。各安装包按独立的固定摘要校验相应的库。
 
 ```bash
 bash libfprint/boot-status/build.sh --version-phases "$work/version-phases"
@@ -39,6 +41,36 @@ python3 -I -S -B libfprint/boot-status/test-report.py
 [复位前查询](before-reset.h)要求 DMI 产品名为 `MRGF-XX`、开机未满 90 秒且 SPI 和 IRQ 句柄可用。开始和每次写入前均检查 IRQ。驱动先读 4 字节报头，并校验类型和该步骤要求的确切长度。状态应答为 26 字节，由[共用解析器](boot-status.h)核验命令、校验和、格式版本和芯片标识。三次通信共享 200 毫秒的软件预算，内核调用阻塞时实际耗时可能更长。
 
 v3 要求固件版本命令在同一次高电平中断中返回 6 字节确认和 26 字节版本应答，并核验 `GF_HC460SEC_APP_`、五位十进制版本及末尾 NUL。版本日志只记成功或失败原因。首次复位如果发生在预热、芯片检查、登记或前一个动作的清理期间，本进程的实验即结束。在途操作取消、超时、传输不完整或应答有误，均停止额外查询。取消时，驱动完成正常复位收尾后向上层报告取消。其余诊断错误交回常规初始化。[已知版本应答格式](https://github.com/lexakimov/goodix51c0_spi-reversing/blob/6fbad93d56bce76a84acd630e49eec4cabe11f50/PROTOCOL.md#L248-L291)
+
+## 启用一次细分诊断
+
+已有 `mrgf-v3-phases.pyz` 时，在本机终端安装。看到 **已就绪** 后，在显示的期限内从桌面选择 **关机**，等机器完全关机。用已登记的手指按一次电源键并松开，等登录界面的自动指纹请求结束，期间保持读头无接触，再用密码进入桌面。
+
+```bash
+sudo /usr/bin/python3 -I -S -B "$HOME/.local/share/mrgf-fp-trials/mrgf-v3-phases.pyz" install
+```
+
+进入桌面后，可用下面的命令读取这次选中的启动和 `fprintd` 调用。若有第二次触摸，解读结果时应一并注明。若还没有选中调用，报告会提示回执的状态。
+
+```bash
+sudo /usr/bin/python3 -I -S -B /opt/mrgf-fp-version-phases/report.py --selected-phases
+```
+
+同一个包的 `status` 查看就绪、过期或已占用状态，`disable` 撤下本次配置并保留回执。安装当次启动、普通重启和缺少关机记录时都会跳过。原 v3 名额待用、状态不完整、已有实验环境，或原 v3 在本次启动刚被选中时，细分诊断留待以后。两份回执因此分属不同启动。查看或撤销原 v3 时，请使用当时交付的原包。[细分服务配置](trial/74-mrgf-fp-version-phases.conf) · [选择条件](trial/select.sh)
+
+```bash
+sudo /usr/bin/python3 -I -S -B "$HOME/.local/share/mrgf-fp-trials/mrgf-v3-phases.pyz" status
+sudo /usr/bin/python3 -I -S -B "$HOME/.local/share/mrgf-fp-trials/mrgf-v3-phases.pyz" disable
+```
+
+自行制包时，在完成细分构建的 shell 中执行以下命令。安装包内含库、选择脚本、报告和对应服务配置。
+
+```bash
+dest="$HOME/.local/share/mrgf-fp-trials"
+mkdir -p -- "$dest"
+python3 -I -S -B libfprint/boot-status/trial/trial.py pack --version-phases \
+    "$work/version-phases/libfprint-2.so.2" "$dest/mrgf-v3-phases.pyz"
+```
 
 ## 启用一次 v3 冷启动对照
 
@@ -126,6 +158,18 @@ python3 -I -S -B libfprint/boot-status/report.py --boot -1
 `skipped` 表示前置条件未满足，`busy` 表示请求尚未发完时 IRQ 已经拉高，`io` 表示输入输出失败或短传输，`timeout` 表示软件预算耗尽，`header` 表示报文外层头部不符。状态查询的 `invalid` 表示内层报文检查失败。版本查询的 `invalid` 还包括确认包后读到 IRQ 已低。`unsupported` 表示版本或芯片不适用，`interrupted` 表示首次状态返回前又发生了复位。
 
 可选构建的 `version=ack-invalid` 表示确认包的内层解析或字段检查失败，`version=irq-low` 表示确认包通过后采样到 IRQ 已低，`version=reply-invalid` 表示版本回复的内层解析或命令、长度检查失败。原安装包仍使用统称 `invalid`。仓库中的新版报告可以直接判读原有日志。
+
+细分构建在包校验失败处先记 `check`，再记对应的 `version`。两条事件属于同一进程、同一次服务调用，且在驱动记录中相邻时，报告才解释具体检查项。只有阶段标签的旧诊断记录仍可用于判断阶段。
+
+| `check` | 首个未通过的检查 |
+| --- | --- |
+| `ack-length` / `reply-length` | 内层声明长度与本步骤要求的长度不符。外层报头和定长读取此前均已通过。 |
+| `ack-checksum` / `reply-checksum` | 内层声明长度符合要求，严格包校验和未通过。 |
+| `ack-command` / `reply-command` | 确认包命令字应为 `B0`，版本回复命令字应为 `A8`。 |
+| `ack-echo` | 确认包的回显与本次版本请求的命令字不符。 |
+| `ack-flags` | 确认包标志与探测要求的 `07` 不符。 |
+
+一份包若有多项差异，只报告按表中顺序最先失败的一项。`irq-low` 表示两包之间一次 GPIO 采样读到低电平，物理短读仍记 `io`。两者都没有包字段 `check`。版本字符串的家族、数字或结尾不符仍归入 `unsupported`。
 
 报告只比较同一启动、同一进程和同一服务调用中的一组有序记录。v2 对照依次检查 `pre`、`before-reset`、`state`。v3 的复位前对照还要求出现 `version=ok` 和位于复位标记前的 `after-version`。必要记录缺失、重复或乱序时，比较结果为未知。v2 的 `pov_valid=1->0` 表示有效位在两个观察点之间消失，期间还经过状态查询、硬复位、等待和版本交互。`0->0` 只说明两个观察点的有效位都为零。身份及样本来源仍需另外验证。
 

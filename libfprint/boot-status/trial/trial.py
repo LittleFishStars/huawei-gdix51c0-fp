@@ -15,40 +15,62 @@ import zipfile
 from contextlib import contextmanager
 from pathlib import Path
 
-NAME = "mrgf-fp-version-trial"
-BASE = Path("/opt") / NAME
-STATE = Path("/var/lib") / NAME
-ENTRY = Path("/run") / NAME / "trial.env"
-DROP = Path("/etc/systemd/system/fprintd.service.d/75-mrgf-fp-version.conf")
 NORMAL = Path("/opt/huawei-mrgf-fprint")
 MODEL = Path("/sys/class/dmi/id/product_name")
 BOOT = Path("/proc/sys/kernel/random/boot_id")
 UNIT = "fprintd.service"
 LIB = "libfprint-2.so.2"
-LIB_SHA256 = "dbfaf0cbcd3c57bf4124cdc3010bc2feeae42075fa306a324dad07f0e3a72809"
 UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
-SUPPORT = ("library.env", "select.sh", DROP.name)
-NAMES = (LIB, *SUPPORT, "report.py")
 
 
-def manifest(files):
+class Profile:
+    def __init__(self, name, drop, digest):
+        self.name = name
+        self.digest = digest
+        self.base = Path("/opt") / name
+        self.state = Path("/var/lib") / name
+        self.entry = Path("/run") / name / "trial.env"
+        self.drop = Path("/etc/systemd/system/fprintd.service.d") / drop
+        self.names = (LIB, "library.env", "select.sh", drop, "report.py")
+
+
+V3 = Profile(
+    "mrgf-fp-version-trial",
+    "75-mrgf-fp-version.conf",
+    "dbfaf0cbcd3c57bf4124cdc3010bc2feeae42075fa306a324dad07f0e3a72809",
+)
+PHASES = Profile(
+    "mrgf-fp-version-phases",
+    "74-mrgf-fp-version-phases.conf",
+    "fd2dc74eb3bcdcb3ca70bea52a134359dbe85d84a614e77dbafcc911e9131619",
+)
+
+
+def manifest(profile, files):
     return "".join(
-        f"{hashlib.sha256(files[name]).hexdigest()}  {name}\n" for name in NAMES
+        f"{hashlib.sha256(files[name]).hexdigest()}  {name}\n" for name in profile.names
     ).encode("ascii")
 
 
-def check_library(data):
-    if hashlib.sha256(data).hexdigest() != LIB_SHA256:
-        raise ValueError("实验库 SHA-256 与已验证的 v3 构建不符")
+def check_library(profile, data):
+    if hashlib.sha256(data).hexdigest() != profile.digest:
+        raise ValueError(f"实验库 SHA-256 与已验证的 {profile.name} 构建不符")
 
 
-def pack(library, output):
+def pack(profile, library, output):
     here = Path(__file__).resolve().parent
-    files = {name: (here / name).read_bytes() for name in SUPPORT}
-    files[LIB] = library.read_bytes()
-    check_library(files[LIB])
-    files["report.py"] = (here.parent / "report.py").read_bytes()
-    files["checksums"] = manifest(files)
+    data = library.read_bytes()
+    check_library(profile, data)
+    env_file = "phases.env" if profile is PHASES else "library.env"
+    files = {
+        LIB: data,
+        "library.env": (here / env_file).read_bytes(),
+        "select.sh": (here / "select.sh").read_bytes(),
+        profile.drop.name: (here / profile.drop.name).read_bytes(),
+        "report.py": (here.parent / "report.py").read_bytes(),
+        "profile": profile.name.encode("ascii"),
+    }
+    files["checksums"] = manifest(profile, files)
     files["__main__.py"] = Path(__file__).read_bytes()
     with tempfile.TemporaryDirectory(dir=output.parent) as scratch:
         archive = Path(scratch) / "trial.pyz"
@@ -63,14 +85,21 @@ def pack(library, output):
 
 def payload(archive):
     with zipfile.ZipFile(archive) as bundle:
-        if sorted(bundle.namelist()) != sorted((*NAMES, "checksums", "__main__.py")):
+        profiles = {p.name.encode("ascii"): p for p in (V3, PHASES)}
+        try:
+            profile = profiles[bundle.read("profile")]
+        except KeyError:
+            raise ValueError("安装包缺少已知的实验版本标识") from None
+        if sorted(bundle.namelist()) != sorted(
+            (*profile.names, "profile", "checksums", "__main__.py")
+        ):
             raise ValueError("安装包文件清单不符")
-        files = {name: bundle.read(name) for name in NAMES}
-        check_library(files[LIB])
-        files["checksums"] = manifest(files)
+        files = {name: bundle.read(name) for name in profile.names}
+        check_library(profile, files[LIB])
+        files["checksums"] = manifest(profile, files)
         if files["checksums"] != bundle.read("checksums"):
             raise ValueError("安装包内容与校验清单不符")
-    return files
+    return profile, files
 
 
 def trusted_directory(path, create_mode=None):
@@ -101,10 +130,10 @@ def sync_directory(path):
 
 
 @contextmanager
-def state_lock(create=False):
-    trusted_directory(STATE.parent)
-    trusted_directory(STATE, 0o700 if create else None)
-    fd = os.open(STATE, os.O_DIRECTORY | os.O_NOFOLLOW)
+def state_lock(state, create=False):
+    trusted_directory(state.parent)
+    trusted_directory(state, 0o700 if create else None)
+    fd = os.open(state, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield
@@ -190,24 +219,44 @@ def loaded():
     return properties
 
 
-def check_loaded():
+def check_loaded(profile):
     props = loaded()
-    pre = props.get("ExecStartPre", "")
-    cleanup = f"/usr/bin/rm -f -- {ENTRY}"
-    selector = str(BASE / "select.sh")
-    paths = props.get("ReadWritePaths", "").split()
+    drops = props.get("DropInPaths", "").split()
+    env = props.get("EnvironmentFiles", "").split()
+    # A deployed 75 still expects its optional environment file to be last.
+    has_v3 = str(V3.drop) in drops
+    suffix = [profile, V3] if profile is PHASES and has_v3 else [profile]
+    expected_drops = [p for p in drops if Path(p).name == "70-mrgf-fp-status.conf"]
+    expected_drops += [str(p.drop) for p in suffix]
+    tail = []
+    commands = []
+    for item in suffix:
+        tail.extend((str(item.entry), "(ignore_errors=yes)"))
+        selector = (
+            "/usr/bin/timeout --kill-after=0.2 1 /usr/bin/bash --noprofile --norc "
+            f"{item.base}/select.sh"
+        )
+        if item is PHASES:
+            selector += " --version-phases"
+        commands.extend((f"/usr/bin/rm -f -- {item.entry}", selector))
+    pre = re.findall(
+        r"argv\[\]=([^;]+?) ; ignore_errors=(yes|no) ;", props.get("ExecStartPre", "")
+    )
+    selected_commands = [(cmd, ignore) for cmd, ignore in pre if cmd in commands]
+    writable = {p.removeprefix("-") for p in props.get("ReadWritePaths", "").split()}
+    runtime = props.get("RuntimeDirectory", "").split()
     if not (
         props.get("LoadState") == "loaded"
         and props.get("NeedDaemonReload") == "no"
-        and str(DROP) in props.get("DropInPaths", "").split()
-        and NAME in props.get("RuntimeDirectory", "").split()
+        and [p for p in drops if p in expected_drops] == expected_drops
+        and all(item.name in runtime for item in suffix)
         and props.get("RuntimeDirectoryMode") == "0700"
         and props.get("RuntimeDirectoryPreserve") == "no"
-        and props.get("EnvironmentFiles", "").endswith(f"{ENTRY} (ignore_errors=yes)")
-        and str(STATE / "slot") in (p.removeprefix("-") for p in paths)
-        and cleanup in pre
-        and selector in pre
-        and pre.index(cleanup) < pre.index(selector)
+        and env[-len(tail) :] == tail
+        and env.count(str(profile.entry)) == 1
+        and (profile is not PHASES or env.count(str(V3.entry)) == int(has_v3))
+        and all(str(item.state / "slot") in writable for item in suffix)
+        and selected_commands == [(cmd, "yes") for cmd in commands]
         and "path=/usr/lib/fprintd ;" in props.get("ExecStart", "")
     ):
         raise ValueError(
@@ -215,21 +264,21 @@ def check_loaded():
         )
 
 
-def inspect_payload(files, install=False):
-    trusted_directory(BASE, 0o755 if install else None)
+def inspect_payload(base, files, install=False):
+    trusted_directory(base, 0o755 if install else None)
     allowed = set(files) | {f".{name}.mrgf-installing" for name in files}
-    if any(item.name not in allowed for item in BASE.iterdir()):
-        raise ValueError(f"实验库目录中有本安装包以外的文件  {BASE}")
+    if any(item.name not in allowed for item in base.iterdir()):
+        raise ValueError(f"实验库目录中有本安装包以外的文件  {base}")
     for name, data in files.items():
         mode = 0o755 if name in (LIB, "select.sh") else 0o644
         if install:
-            put_once(BASE / name, data, mode)
-        elif not same_file(BASE / name, data, mode):
+            put_once(base / name, data, mode)
+        elif not same_file(base / name, data, mode):
             raise ValueError(f"实验文件缺失  {name}")
 
 
-def arm_record():
-    marker = STATE / "armed"
+def arm_record(state):
+    marker = state / "armed"
     metadata = marker.lstat()
     if (
         not stat.S_ISREG(metadata.st_mode)
@@ -245,14 +294,16 @@ def arm_record():
     return match[1], int(match[2])
 
 
-def outcome():
-    if os.path.lexists(STATE / "disabled"):
+def outcome(profile):
+    state = profile.state
+    if os.path.lexists(state / "disabled"):
         return "已撤销。"
-    if os.path.lexists(STATE / "slot/used"):
-        return "该次名额已占用。可以读取选定调用的报告。"
-    if not os.path.lexists(STATE / "armed"):
+    if os.path.lexists(state / "slot/used"):
+        option = "--selected-phases" if profile is PHASES else "--selected"
+        return f"该次名额已占用。可运行 python3 -I -S -B {profile.base}/report.py {option}。"
+    if not os.path.lexists(state / "armed"):
         return "尚未启用。"
-    _, deadline = arm_record()
+    _, deadline = arm_record(state)
     remaining = deadline - int(time.time())
     if remaining <= 0:
         return "本次实验已过期。"
@@ -263,71 +314,74 @@ def outcome():
     )
 
 
-def install(files):
+def install(profile, files):
     if MODEL.read_text().strip() != "MRGF-XX":
         raise ValueError("此安装包适用于 MRGF-XX")
     boot = BOOT.read_text().strip()
     if not re.fullmatch(UUID, boot):
         raise ValueError("读取本次启动标识失败")
-    trusted_directory(BASE.parent)
-    trusted_directory(DROP.parent)
+    base, state, drop = profile.base, profile.state, profile.drop
+    trusted_directory(base.parent)
+    trusted_directory(drop.parent)
     check_resolution([NORMAL])
-    with state_lock(create=True):
-        if os.path.lexists(STATE / "disabled") or os.path.lexists(STATE / "slot/used"):
-            print(outcome())
+    with state_lock(state, create=True):
+        if os.path.lexists(state / "disabled") or os.path.lexists(state / "slot/used"):
+            print(outcome(profile))
             return
-        trusted_directory(STATE / "slot", 0o700)
-        same_file(DROP, files[DROP.name], 0o644)  # 先检查已存在的同名配置。
-        inspect_payload(files, install=True)
-        check_resolution([BASE, NORMAL])
-        put_once(DROP, files[DROP.name], 0o644)
+        trusted_directory(state / "slot", 0o700)
+        same_file(drop, files[drop.name], 0o644)  # 先检查已存在的同名配置。
+        inspect_payload(base, files, install=True)
+        check_resolution([base, NORMAL])
+        put_once(drop, files[drop.name], 0o644)
         run("/usr/bin/systemctl", "daemon-reload")
-        check_loaded()
-        if not os.path.lexists(STATE / "armed"):
+        check_loaded(profile)
+        if not os.path.lexists(state / "armed"):
             deadline = int(time.time()) + 7 * 86400
-            put_once(STATE / "armed", f"{boot}\n{deadline}\n".encode("ascii"), 0o600)
-        print(outcome())
+            put_once(state / "armed", f"{boot}\n{deadline}\n".encode("ascii"), 0o600)
+        print(outcome(profile))
 
 
-def disable(files):
-    if not os.path.lexists(STATE) and not os.path.lexists(DROP):
+def disable(profile, files):
+    state, drop, entry = profile.state, profile.drop, profile.entry
+    if not os.path.lexists(state) and not os.path.lexists(drop):
         print("未安装本次实验。")
         return
-    with state_lock():
-        put_once(STATE / "disabled", b"disabled\n", 0o600)
-        if ENTRY.is_symlink() and ENTRY.readlink() == BASE / "library.env":
-            ENTRY.unlink(missing_ok=True)
-        if same_file(DROP, files[DROP.name], 0o644):
-            DROP.unlink()
-            sync_directory(DROP.parent)
+    with state_lock(state):
+        put_once(state / "disabled", b"disabled\n", 0o600)
+        if entry.is_symlink() and entry.readlink() == profile.base / "library.env":
+            entry.unlink(missing_ok=True)
+        if same_file(drop, files[drop.name], 0o644):
+            drop.unlink()
+            sync_directory(drop.parent)
         run("/usr/bin/systemctl", "daemon-reload")
-        if str(DROP) in loaded().get("DropInPaths", "").split():
+        if str(drop) in loaded().get("DropInPaths", "").split():
             raise ValueError("systemd 仍加载实验配置，可重试 disable")
         print("已撤销。后续服务调用使用原配置，已记录的实验仍可查看。")
 
 
-def status(files):
-    if not os.path.lexists(STATE):
-        if os.path.lexists(DROP):
+def status(profile, files):
+    state, drop = profile.state, profile.drop
+    if not os.path.lexists(state):
+        if os.path.lexists(drop):
             raise ValueError("已有同名服务配置，缺少本次实验的状态目录")
         print("未安装本次实验。")
         return
-    with state_lock():
-        if os.path.lexists(STATE / "disabled"):
+    with state_lock(state):
+        if os.path.lexists(state / "disabled"):
             if (
-                os.path.lexists(DROP)
-                or str(DROP) in loaded().get("DropInPaths", "").split()
+                os.path.lexists(drop)
+                or str(drop) in loaded().get("DropInPaths", "").split()
             ):
                 raise ValueError("选择已停用，服务配置仍待撤回，请重试 disable")
-        elif os.path.lexists(STATE / "armed"):
-            trusted_directory(STATE / "slot")
-            if stat.S_IMODE(STATE.stat().st_mode) != 0o700 or not same_file(
-                DROP, files[DROP.name], 0o644
+        elif os.path.lexists(state / "armed"):
+            trusted_directory(state / "slot")
+            if stat.S_IMODE(state.stat().st_mode) != 0o700 or not same_file(
+                drop, files[drop.name], 0o644
             ):
                 raise ValueError("实验状态目录权限或当前服务配置有误")
-            inspect_payload(files)
-            check_loaded()
-        print(outcome())
+            inspect_payload(profile.base, files)
+            check_loaded(profile)
+        print(outcome(profile))
 
 
 def main():
@@ -341,16 +395,21 @@ def main():
         packing = actions.add_parser(
             "pack", help="从源码和固定摘要的实验库生成本机安装包"
         )
+        packing.add_argument(
+            "--version-phases", action="store_true", help="选择版本查询分阶段诊断库"
+        )
         packing.add_argument("library", type=Path)
         packing.add_argument("output", type=Path)
     args = parser.parse_args()
     if args.action == "pack":
-        pack(args.library, args.output)
+        pack(PHASES if args.version_phases else V3, args.library, args.output)
         return
     if os.geteuid() != 0:
         raise ValueError("请在本机终端通过 sudo 运行此操作")
-    files = payload(sys.argv[0])
-    {"install": install, "disable": disable, "status": status}[args.action](files)
+    profile, files = payload(sys.argv[0])
+    {"install": install, "disable": disable, "status": status}[args.action](
+        profile, files
+    )
 
 
 if __name__ == "__main__":

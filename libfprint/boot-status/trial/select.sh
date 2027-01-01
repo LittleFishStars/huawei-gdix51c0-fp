@@ -5,9 +5,14 @@
 set -euo pipefail
 umask 077
 export PATH=/usr/bin LC_ALL=C
-base=/opt/mrgf-fp-version-trial
-state=/var/lib/mrgf-fp-version-trial
-run=/run/mrgf-fp-version-trial
+case $#:${1-} in
+    0:) name=mrgf-fp-version-trial ;;
+    1:--version-phases) name=mrgf-fp-version-phases ;;
+    *) exit 0 ;;
+esac
+base=/opt/$name
+state=/var/lib/$name
+run=/run/$name
 old_env=/run/mrgf-fp-status/trial.env
 
 [[ -d $state && ! -L $state ]] || exit 0
@@ -16,6 +21,44 @@ exec 9<. || exit 0
 flock --exclusive --nonblock 9 || exit 0
 [[ . -ef $state && ! -L $state && $(stat -c %a -- .) == 700 ]] || exit 0
 [[ -d slot && ! -L slot && ! -e slot/used && ! -L slot/used ]] || exit 0
+
+absent() { [[ ! -e $1 && ! -L $1 ]]; }
+private_dir() { [[ -d $1 && ! -L $1 && -O $1 && $(stat -c %a -- "$1") == 700 ]]; }
+read_record() {
+    [[ -f $1 && ! -L $1 && -O $1 && $(stat -c %a:%s -- "$1") == "600:$2" ]] &&
+        IFS= read -r REPLY < "$1" && [[ $REPLY =~ $3 ]]
+}
+
+v3_state=/var/lib/mrgf-fp-version-trial
+v3_run=/run/mrgf-fp-version-trial
+v3_lock=
+
+v3_clear() {
+    local used=$v3_state/slot/used disabled=$v3_state/disabled REPLY
+    absent "$v3_run/trial.env" && [[ ! -L $v3_run ]] || return 1
+    if [[ -n $v3_lock ]]; then
+        [[ ! -L $v3_state && $v3_state -ef /dev/fd/$v3_lock ]]
+        return
+    fi
+    if absent "$v3_state"; then
+        absent "$v3_run" && absent /opt/mrgf-fp-version-trial &&
+            absent /etc/systemd/system/fprintd.service.d/75-mrgf-fp-version.conf
+        return
+    fi
+    # 74 precedes the deployed 75. Yield to a pending v3 before taking its
+    # read-only directory lock; validate its terminal receipts once under lock.
+    private_dir "$v3_state" && [[ -d $used || -f $disabled ]] || return 1
+    exec {v3_lock}<"$v3_state" || return 1
+    flock --shared --nonblock "$v3_lock" && [[ $v3_state -ef /dev/fd/$v3_lock ]] || return 1
+    absent "$disabled" || read_record "$disabled" 9 '^disabled$' || return 1
+    absent "$v3_state/slot" || private_dir "$v3_state/slot" || return 1
+    if absent "$used"; then
+        [[ -f $disabled ]]
+        return
+    fi
+    private_dir "$used" && read_record "$used/boot" 37 "$uuid" && [[ $REPLY != "$boot" ]] &&
+        read_record "$used/invocation" 33 '^[0-9a-f]{32}$'
+}
 
 available() {
     [[ ! -e disabled && ! -L disabled && -d $run && ! -L $run &&
@@ -41,7 +84,8 @@ eligible() {
     read -r uptime _ < /proc/uptime || return 1
     [[ $uptime =~ ^([0-9]|[1-8][0-9])\.[0-9]+$ ]] || return 1
     IFS= read -r messages < /sys/bus/spi/devices/spi-GDIX51C0:00/statistics/messages || return 1
-    [[ $messages == 0 ]]
+    [[ $messages == 0 ]] || return 1
+    [[ $name != mrgf-fp-version-phases ]] || v3_clear
 }
 eligible || exit 0
 

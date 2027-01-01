@@ -41,20 +41,27 @@ typedef enum {
   PRE_BAD_SUM, PRE_NEW_LAYOUT, POST_BAD_SUM, POST_NEW_LAYOUT, STILL_HIGH,
   VERSION_STILL_HIGH, POST_BUSY, DEADLINE_AT_POST,
   BUSY_INITIAL, BUSY_AFTER_HEADER, SHORT_WRITE, NO_ACK, SHORT_ACK, IRQ_LOST, IRQ_READ_ERROR,
-  ACK_OUTER_SIZE, ACK_OUTER_TYPE, ACK_BAD_SUM, ACK_WRONG_CMD, ACK_ECHO, ACK_FLAGS,
-  VERSION_SIZE, VERSION_BAD_SUM, VERSION_CMD, VERSION_FAMILY, VERSION_DIGIT,
+  ACK_OUTER_SIZE, ACK_OUTER_TYPE, ACK_FIELDS,
+  VERSION_SIZE, SHORT_VERSION, REPLY_FIELDS, VERSION_FAMILY, VERSION_DIGIT,
   VERSION_NUL, DIFFERENT_VERSION, DOCUMENTED_VERSION, POST_SHORT_READ, DEADLINE_AT_ACK,
   CANCEL_INITIAL, CANCEL_AT_ACK, CANCEL_AFTER_VERSION, CANCEL_D5,
   CLEANUP_FIRST, CLEANUP_NO_GPIO, V1_CLEANUP, V2_CLEANUP,
   RESET_FAIL, RISE_FAIL, FALL_FAIL, D5_FAIL
 } Fault;
 
+typedef enum {
+  INNER_ZERO = 1 << 0, INNER_SHORT = 1 << 1, INNER_LONG = 1 << 2,
+  BAD_SUM = 1 << 3, ZERO_SUM = 1 << 4, NULL_SUM = 1 << 5,
+  WRONG_COMMAND = 1 << 6, WRONG_ECHO = 1 << 7, WRONG_FLAGS = 1 << 8
+} PacketChanges;
+
 typedef struct {
   const char *name;
   FpiDeviceAction action;
   Fault fault;
   guint writes, reads;
-  const char *pre, *version, *after;
+  const char *pre, *version, *after, *check;
+  PacketChanges changes;
 } Case;
 
 #define COUNTERS " pov_count=3 cleared=0 wake_fp=0 wake_ec=0 captures=0"
@@ -63,62 +70,86 @@ typedef struct {
 #define VERIFY FPI_DEVICE_ACTION_VERIFY
 #define IDENTIFY FPI_DEVICE_ACTION_IDENTIFY
 
+#define CASE(name, action, fault, writes, reads, pre, version, after) \
+  { name, action, fault, writes, reads, pre, version, after, NULL, 0 }
+#define ACK(name, changes, check) \
+  { name, VERIFY, ACK_FIELDS, 8, 4, HAS_DATA, "ack-invalid", NULL, check, changes }
+#define REPLY(name, changes, check) \
+  { name, VERIFY, REPLY_FIELDS, 8, 6, HAS_DATA, "reply-invalid", NULL, check, changes }
+
 static const Case cases[] = {
-  { "retained", VERIFY, OK, 12, 8, HAS_DATA, "ok", HAS_DATA },
-  { "lost", IDENTIFY, STATE_LOST, 12, 8, HAS_DATA, "ok", EMPTY },
-  { "protocol-md-14210", VERIFY, DOCUMENTED_VERSION, 12, 8, HAS_DATA, "ok", HAS_DATA },
-  { "other-five-digits", VERIFY, DIFFERENT_VERSION, 12, 8, HAS_DATA, "ok", HAS_DATA },
-  { "empty", VERIFY, PRE_EMPTY, 4, 2, EMPTY, NULL, NULL },
-  { "no-valid-flag", VERIFY, PRE_NO_FLAG, 4, 2, "v4 pov_valid=0 available=2" COUNTERS, NULL, NULL },
-  { "no-available-frames", VERIFY, PRE_NO_COUNT, 4, 2, "v4 pov_valid=1 available=0" COUNTERS, NULL, NULL },
-  { "bad-pre-checksum", VERIFY, PRE_BAD_SUM, 4, 2, "invalid", NULL, NULL },
-  { "unsupported-pre-layout", VERIFY, PRE_NEW_LAYOUT, 4, 2, "unsupported version=5", NULL, NULL },
-  { "busy-initial", VERIFY, BUSY_INITIAL, 0, 0, "busy", NULL, NULL },
-  { "busy-after-version-command-header", VERIFY, BUSY_AFTER_HEADER, 7, 2, HAS_DATA, "busy", NULL },
-  { "short-version-command-write", VERIFY, SHORT_WRITE, 8, 2, HAS_DATA, "io", NULL },
-  { "pre-irq-never-falls", VERIFY, STILL_HIGH, 4, 2, HAS_DATA, "timeout", NULL },
-  { "version-irq-never-falls", VERIFY, VERSION_STILL_HIGH, 8, 6, HAS_DATA, "timeout", NULL },
-  { "missing-ack", VERIFY, NO_ACK, 8, 2, HAS_DATA, "timeout", NULL },
-  { "short-ack", VERIFY, SHORT_ACK, 8, 4, HAS_DATA, "io", NULL },
-  { "irq-falls-between-ack-and-version", VERIFY, IRQ_LOST, 8, 4, HAS_DATA, "irq-low", NULL },
-  { "irq-read-error-after-ack", VERIFY, IRQ_READ_ERROR, 8, 4, HAS_DATA, "io", NULL },
-  { "ack-outer-size", VERIFY, ACK_OUTER_SIZE, 8, 3, HAS_DATA, "header", NULL },
-  { "ack-outer-type", VERIFY, ACK_OUTER_TYPE, 8, 3, HAS_DATA, "header", NULL },
-  { "ack-checksum", VERIFY, ACK_BAD_SUM, 8, 4, HAS_DATA, "ack-invalid", NULL },
-  { "ack-command", VERIFY, ACK_WRONG_CMD, 8, 4, HAS_DATA, "ack-invalid", NULL },
-  { "ack-echo", VERIFY, ACK_ECHO, 8, 4, HAS_DATA, "ack-invalid", NULL },
-  { "ack-status", VERIFY, ACK_FLAGS, 8, 4, HAS_DATA, "ack-invalid", NULL },
-  { "version-outer-size", VERIFY, VERSION_SIZE, 8, 5, HAS_DATA, "header", NULL },
-  { "version-checksum", VERIFY, VERSION_BAD_SUM, 8, 6, HAS_DATA, "reply-invalid", NULL },
-  { "version-command", VERIFY, VERSION_CMD, 8, 6, HAS_DATA, "reply-invalid", NULL },
-  { "version-family", VERIFY, VERSION_FAMILY, 8, 6, HAS_DATA, "unsupported", NULL },
-  { "version-digit", VERIFY, VERSION_DIGIT, 8, 6, HAS_DATA, "unsupported", NULL },
-  { "version-terminator", VERIFY, VERSION_NUL, 8, 6, HAS_DATA, "unsupported", NULL },
-  { "bad-second-status", VERIFY, POST_BAD_SUM, 12, 8, HAS_DATA, "ok", "invalid" },
-  { "unsupported-second-status", VERIFY, POST_NEW_LAYOUT, 12, 8, HAS_DATA, "ok", "unsupported version=5" },
-  { "short-second-status", VERIFY, POST_SHORT_READ, 12, 8, HAS_DATA, "ok", "io" },
-  { "busy-before-second-status", VERIFY, POST_BUSY, 8, 6, HAS_DATA, "ok", "busy" },
-  { "shared-200ms-budget", VERIFY, DEADLINE_AT_ACK, 8, 3, HAS_DATA, "timeout", NULL },
-  { "shared-budget-at-second-status", VERIFY, DEADLINE_AT_POST, 12, 7, HAS_DATA, "ok", "timeout" },
-  { "cancelled-initial", VERIFY, CANCEL_INITIAL, 0, 0, "cancelled", NULL, NULL },
-  { "cancelled-during-ack", IDENTIFY, CANCEL_AT_ACK, 8, 3, HAS_DATA, "cancelled", NULL },
-  { "cancelled-after-version", VERIFY, CANCEL_AFTER_VERSION, 8, 6, HAS_DATA, "ok", "cancelled" },
-  { "cancelled-during-d5", VERIFY, CANCEL_D5, 12, 8, HAS_DATA, "ok", HAS_DATA },
-  { "cleanup-reset-before-verify", VERIFY, CLEANUP_FIRST, 0, 0, "operation", NULL, NULL },
-  { "cleanup-without-gpio-before-verify", VERIFY, CLEANUP_NO_GPIO, 12, 8, HAS_DATA, "ok", HAS_DATA },
-  { "v1-cancelled-after-cleanup", VERIFY, V1_CLEANUP, 0, 0, NULL, NULL, NULL },
-  { "v2-cancelled-after-cleanup", VERIFY, V2_CLEANUP, 4, 2, HAS_DATA, NULL, NULL },
-  { "other-model", VERIFY, UNKNOWN_MODEL, 0, 0, "skipped", NULL, NULL },
-  { "uptime-limit", VERIFY, LATE, 0, 0, "skipped", NULL, NULL },
-  { "open", FPI_DEVICE_ACTION_OPEN, OK, 0, 0, "operation", NULL, NULL },
-  { "probe", FPI_DEVICE_ACTION_PROBE, OK, 0, 0, "operation", NULL, NULL },
-  { "enroll", FPI_DEVICE_ACTION_ENROLL, OK, 0, 0, "operation", NULL, NULL },
-  { "capture", FPI_DEVICE_ACTION_CAPTURE, OK, 0, 0, "operation", NULL, NULL },
-  { "idle", FPI_DEVICE_ACTION_NONE, OK, 0, 0, "operation", NULL, NULL },
-  { "reset-error", VERIFY, RESET_FAIL, 12, 8, HAS_DATA, "ok", HAS_DATA },
-  { "rise-error", VERIFY, RISE_FAIL, 12, 8, HAS_DATA, "ok", HAS_DATA },
-  { "fall-error", VERIFY, FALL_FAIL, 12, 8, HAS_DATA, "ok", HAS_DATA },
-  { "d5-error", VERIFY, D5_FAIL, 12, 8, HAS_DATA, "ok", HAS_DATA },
+  CASE ("retained", VERIFY, OK, 12, 8, HAS_DATA, "ok", HAS_DATA),
+  CASE ("lost", IDENTIFY, STATE_LOST, 12, 8, HAS_DATA, "ok", EMPTY),
+  CASE ("protocol-md-14210", VERIFY, DOCUMENTED_VERSION, 12, 8, HAS_DATA, "ok", HAS_DATA),
+  CASE ("other-five-digits", VERIFY, DIFFERENT_VERSION, 12, 8, HAS_DATA, "ok", HAS_DATA),
+  CASE ("empty", VERIFY, PRE_EMPTY, 4, 2, EMPTY, NULL, NULL),
+  CASE ("no-valid-flag", VERIFY, PRE_NO_FLAG, 4, 2, "v4 pov_valid=0 available=2" COUNTERS, NULL, NULL),
+  CASE ("no-available-frames", VERIFY, PRE_NO_COUNT, 4, 2, "v4 pov_valid=1 available=0" COUNTERS, NULL, NULL),
+  CASE ("bad-pre-checksum", VERIFY, PRE_BAD_SUM, 4, 2, "invalid", NULL, NULL),
+  CASE ("unsupported-pre-layout", VERIFY, PRE_NEW_LAYOUT, 4, 2, "unsupported version=5", NULL, NULL),
+  CASE ("busy-initial", VERIFY, BUSY_INITIAL, 0, 0, "busy", NULL, NULL),
+  CASE ("busy-after-version-command-header", VERIFY, BUSY_AFTER_HEADER, 7, 2, HAS_DATA, "busy", NULL),
+  CASE ("short-version-command-write", VERIFY, SHORT_WRITE, 8, 2, HAS_DATA, "io", NULL),
+  CASE ("pre-irq-never-falls", VERIFY, STILL_HIGH, 4, 2, HAS_DATA, "timeout", NULL),
+  CASE ("version-irq-never-falls", VERIFY, VERSION_STILL_HIGH, 8, 6, HAS_DATA, "timeout", NULL),
+  CASE ("missing-ack", VERIFY, NO_ACK, 8, 2, HAS_DATA, "timeout", NULL),
+  CASE ("short-ack", VERIFY, SHORT_ACK, 8, 4, HAS_DATA, "io", NULL),
+  CASE ("irq-falls-between-ack-and-version", VERIFY, IRQ_LOST, 8, 4, HAS_DATA, "irq-low", NULL),
+  CASE ("irq-read-error-after-ack", VERIFY, IRQ_READ_ERROR, 8, 4, HAS_DATA, "io", NULL),
+  CASE ("ack-outer-size", VERIFY, ACK_OUTER_SIZE, 8, 3, HAS_DATA, "header", NULL),
+  CASE ("ack-outer-type", VERIFY, ACK_OUTER_TYPE, 8, 3, HAS_DATA, "header", NULL),
+  ACK ("ack-inner-zero", INNER_ZERO, "ack-length"),
+  ACK ("ack-inner-short", INNER_SHORT, "ack-length"),
+  ACK ("ack-inner-long", INNER_LONG, "ack-length"),
+  ACK ("ack-checksum", BAD_SUM, "ack-checksum"),
+  ACK ("ack-zero-checksum", ZERO_SUM, "ack-checksum"),
+  ACK ("ack-null-checksum", NULL_SUM, "ack-checksum"),
+  ACK ("ack-command", WRONG_COMMAND, "ack-command"),
+  ACK ("ack-echo", WRONG_ECHO, "ack-echo"),
+  ACK ("ack-status", WRONG_FLAGS, "ack-flags"),
+  ACK ("ack-length-before-checksum", INNER_SHORT | BAD_SUM, "ack-length"),
+  ACK ("ack-checksum-before-command", BAD_SUM | WRONG_COMMAND, "ack-checksum"),
+  ACK ("ack-command-before-echo", WRONG_COMMAND | WRONG_ECHO | WRONG_FLAGS, "ack-command"),
+  ACK ("ack-echo-before-flags", WRONG_ECHO | WRONG_FLAGS, "ack-echo"),
+  CASE ("version-outer-size", VERIFY, VERSION_SIZE, 8, 5, HAS_DATA, "header", NULL),
+  CASE ("short-version", VERIFY, SHORT_VERSION, 8, 6, HAS_DATA, "io", NULL),
+  REPLY ("version-inner-zero", INNER_ZERO, "reply-length"),
+  REPLY ("version-inner-short", INNER_SHORT, "reply-length"),
+  REPLY ("version-inner-long", INNER_LONG, "reply-length"),
+  REPLY ("version-checksum", BAD_SUM, "reply-checksum"),
+  REPLY ("version-zero-checksum", ZERO_SUM, "reply-checksum"),
+  REPLY ("version-null-checksum", NULL_SUM, "reply-checksum"),
+  REPLY ("version-command", WRONG_COMMAND, "reply-command"),
+  REPLY ("version-length-before-checksum", INNER_SHORT | BAD_SUM, "reply-length"),
+  REPLY ("version-checksum-before-command", BAD_SUM | WRONG_COMMAND, "reply-checksum"),
+  CASE ("version-family", VERIFY, VERSION_FAMILY, 8, 6, HAS_DATA, "unsupported", NULL),
+  CASE ("version-digit", VERIFY, VERSION_DIGIT, 8, 6, HAS_DATA, "unsupported", NULL),
+  CASE ("version-terminator", VERIFY, VERSION_NUL, 8, 6, HAS_DATA, "unsupported", NULL),
+  CASE ("bad-second-status", VERIFY, POST_BAD_SUM, 12, 8, HAS_DATA, "ok", "invalid"),
+  CASE ("unsupported-second-status", VERIFY, POST_NEW_LAYOUT, 12, 8, HAS_DATA, "ok", "unsupported version=5"),
+  CASE ("short-second-status", VERIFY, POST_SHORT_READ, 12, 8, HAS_DATA, "ok", "io"),
+  CASE ("busy-before-second-status", VERIFY, POST_BUSY, 8, 6, HAS_DATA, "ok", "busy"),
+  CASE ("shared-200ms-budget", VERIFY, DEADLINE_AT_ACK, 8, 3, HAS_DATA, "timeout", NULL),
+  CASE ("shared-budget-at-second-status", VERIFY, DEADLINE_AT_POST, 12, 7, HAS_DATA, "ok", "timeout"),
+  CASE ("cancelled-initial", VERIFY, CANCEL_INITIAL, 0, 0, "cancelled", NULL, NULL),
+  CASE ("cancelled-during-ack", IDENTIFY, CANCEL_AT_ACK, 8, 3, HAS_DATA, "cancelled", NULL),
+  CASE ("cancelled-after-version", VERIFY, CANCEL_AFTER_VERSION, 8, 6, HAS_DATA, "ok", "cancelled"),
+  CASE ("cancelled-during-d5", VERIFY, CANCEL_D5, 12, 8, HAS_DATA, "ok", HAS_DATA),
+  CASE ("cleanup-reset-before-verify", VERIFY, CLEANUP_FIRST, 0, 0, "operation", NULL, NULL),
+  CASE ("cleanup-without-gpio-before-verify", VERIFY, CLEANUP_NO_GPIO, 12, 8, HAS_DATA, "ok", HAS_DATA),
+  CASE ("v1-cancelled-after-cleanup", VERIFY, V1_CLEANUP, 0, 0, NULL, NULL, NULL),
+  CASE ("v2-cancelled-after-cleanup", VERIFY, V2_CLEANUP, 4, 2, HAS_DATA, NULL, NULL),
+  CASE ("other-model", VERIFY, UNKNOWN_MODEL, 0, 0, "skipped", NULL, NULL),
+  CASE ("uptime-limit", VERIFY, LATE, 0, 0, "skipped", NULL, NULL),
+  CASE ("open", FPI_DEVICE_ACTION_OPEN, OK, 0, 0, "operation", NULL, NULL),
+  CASE ("probe", FPI_DEVICE_ACTION_PROBE, OK, 0, 0, "operation", NULL, NULL),
+  CASE ("enroll", FPI_DEVICE_ACTION_ENROLL, OK, 0, 0, "operation", NULL, NULL),
+  CASE ("capture", FPI_DEVICE_ACTION_CAPTURE, OK, 0, 0, "operation", NULL, NULL),
+  CASE ("idle", FPI_DEVICE_ACTION_NONE, OK, 0, 0, "operation", NULL, NULL),
+  CASE ("reset-error", VERIFY, RESET_FAIL, 12, 8, HAS_DATA, "ok", HAS_DATA),
+  CASE ("rise-error", VERIFY, RISE_FAIL, 12, 8, HAS_DATA, "ok", HAS_DATA),
+  CASE ("fall-error", VERIFY, FALL_FAIL, 12, 8, HAS_DATA, "ok", HAS_DATA),
+  CASE ("d5-error", VERIFY, D5_FAIL, 12, 8, HAS_DATA, "ok", HAS_DATA),
 };
 
 typedef enum { NO_PACKET, PRE_STATE, ACK_PACKET, VERSION_PACKET, POST_STATE } Packet;
@@ -126,11 +157,12 @@ typedef enum { NO_PACKET, PRE_STATE, ACK_PACKET, VERSION_PACKET, POST_STATE } Pa
 static struct {
   FakeDevice dev;
   Fault fault;
+  PacketChanges changes;
   gint64 start, now, release_at;
   guint writes, reads, polls, model_reads;
   Packet pending;
   gboolean read_header, partial_write, version_ok, in_cleanup, fail_d5;
-  GString *normal;
+  GString *normal, *version_bus;
   GPtrArray *messages;
 } sim;
 
@@ -164,9 +196,24 @@ normal_step (const char *name)
   g_string_append (sim.normal, name);
 }
 
+/* For packet faults, record every GPIO sample, transfer and delay between
+ * the first status event and the normal driver's drain. */
+static void
+version_bus_step (const char *name, gulong value)
+{
+  if (sim.version_bus && sim.messages->len && !sim.normal->len)
+    {
+      g_string_append_c (sim.version_bus, ' ');
+      g_string_append (sim.version_bus, name);
+      if (value)
+        g_string_append_printf (sim.version_bus, "%lu", value);
+    }
+}
+
 void
 __wrap_g_usleep (gulong usec)
 {
+  version_bus_step ("sleep", usec);
   if (sim.normal->len)
     {
       g_assert_cmpuint (usec, ==, sim.in_cleanup ? G_USEC_PER_SEC : 200000);
@@ -202,6 +249,7 @@ irq_high (void)
 enum gpiod_line_value
 __wrap_gpiod_line_request_get_value (struct gpiod_line_request *irq, unsigned int offset)
 {
+  version_bus_step ("irq", 0);
   g_assert_true (irq == sim.dev.irq_req);
   g_assert_cmpuint (offset, ==, sim.dev.irq_offset);
   g_assert_cmpuint (sim.normal->len, ==, 0);
@@ -224,6 +272,7 @@ __wrap_write (int fd, const void *buf, size_t len)
   };
   guint index = sim.writes / 2;
 
+  version_bus_step ("write", len);
   g_assert_cmpint (fd, ==, sim.dev.spi_fd);
   g_assert_cmpuint (sim.normal->len, ==, 0);
   g_assert_false (irq_high ());
@@ -245,6 +294,55 @@ __wrap_write (int fd, const void *buf, size_t len)
       sim.pending = commands[index].next;
     }
   return (ssize_t) len;
+}
+
+static void
+change_command (Packet packet, guint8 *body, guint size, PacketChanges changes)
+{
+  guint checksum_at = size - 1;
+
+  if (changes & INNER_ZERO)
+    body[1] = 0;
+  if (changes & INNER_LONG)
+    body[2] = 1;
+  if (changes & INNER_SHORT)
+    {
+      body[1]--;
+      checksum_at--;
+    }
+  /* These other commands give a genuine 0x88 checksum on the otherwise
+   * intact examples. The alternate ACK echo gives a genuine zero. */
+  if (changes & WRONG_COMMAND)
+    body[0] = packet == ACK_PACKET ? 0x70 : 0x85;
+  if (changes & WRONG_ECHO)
+    body[GOODIX_WIRE_COMMAND_HEADER_SIZE] = 0xf0;
+  if (changes & WRONG_FLAGS)
+    body[GOODIX_WIRE_COMMAND_HEADER_SIZE + 1] = 6;
+
+  body[checksum_at] = goodix_wire_checksum (body, checksum_at);
+  if (changes == WRONG_COMMAND)
+    g_assert_cmpuint (body[checksum_at], ==, GOODIX_WIRE_NULL_CHECKSUM);
+  if (changes == WRONG_ECHO)
+    g_assert_cmpuint (body[checksum_at], ==, 0);
+  if (changes & BAD_SUM)
+    body[checksum_at] ^= 1;
+  if (changes & ZERO_SUM)
+    {
+      g_assert_cmpuint (body[checksum_at], !=, 0);
+      body[checksum_at] = 0;
+    }
+  if (changes & NULL_SUM)
+    {
+      g_assert_cmpuint (body[checksum_at], !=, GOODIX_WIRE_NULL_CHECKSUM);
+      body[checksum_at] = GOODIX_WIRE_NULL_CHECKSUM;
+      g_assert_true (goodix_wire_validate_command (body, size, TRUE, NULL));
+    }
+  if (changes == INNER_SHORT)
+    {
+      gsize len;
+      g_assert_true (goodix_wire_validate_command (body, size, FALSE, &len));
+      g_assert_cmpuint (len, ==, size - GOODIX_WIRE_COMMAND_OVERHEAD - 1);
+    }
 }
 
 static void
@@ -270,15 +368,14 @@ fill_body (Packet packet, guint8 *body, guint size)
 
   if (packet == ACK_PACKET)
     {
-      cmd = sim.fault == ACK_WRONG_CMD ? 0xb2 : 0xb0;
+      cmd = 0xb0;
       data_size = 2;
-      data[0] = sim.fault == ACK_ECHO ? 0xaf : 0xa8;
-      data[1] = sim.fault == ACK_FLAGS ? 6 : 7;
-      damage_checksum = sim.fault == ACK_BAD_SUM;
+      data[0] = 0xa8;
+      data[1] = 7;
     }
   else if (packet == VERSION_PACKET)
     {
-      cmd = sim.fault == VERSION_CMD ? 0xae : 0xa8;
+      cmd = 0xa8;
       memcpy (data, "GF_HC460SEC_APP_14213", sizeof data);
       if (sim.fault == DIFFERENT_VERSION)
         memcpy (data + 16, "00002", 5);
@@ -288,7 +385,6 @@ fill_body (Packet packet, guint8 *body, guint size)
         data[20] = 'A';
       if (sim.fault == VERSION_NUL)
         data[21] = '!';
-      damage_checksum = sim.fault == VERSION_BAD_SUM;
     }
   else
     {
@@ -303,6 +399,9 @@ fill_body (Packet packet, guint8 *body, guint size)
       damage_checksum = sim.fault == (pre ? PRE_BAD_SUM : POST_BAD_SUM);
     }
   g_assert_true (goodix_wire_encode_command (cmd, data, data_size, body, size, NULL));
+  if ((packet == ACK_PACKET && sim.fault == ACK_FIELDS) ||
+      (packet == VERSION_PACKET && sim.fault == REPLY_FIELDS))
+    change_command (packet, body, size, sim.changes);
   if (damage_checksum)
     body[size - 1] ^= 1;
 }
@@ -319,6 +418,7 @@ __wrap_ioctl (int fd, unsigned long request, ...)
   Packet packet = sim.pending;
   guint size = packet == ACK_PACKET ? 6 : 26;
 
+  version_bus_step ("read", xfer->len);
   g_assert_cmpint (fd, ==, sim.dev.spi_fd);
   g_assert_cmpuint (request, ==, SPI_IOC_MESSAGE (1));
   g_assert_cmpuint (sim.normal->len, ==, 0);
@@ -347,6 +447,7 @@ __wrap_ioctl (int fd, unsigned long request, ...)
     {
       fill_body (packet, rx, size);
       if ((packet == ACK_PACKET && sim.fault == SHORT_ACK) ||
+          (packet == VERSION_PACKET && sim.fault == SHORT_VERSION) ||
           (packet == POST_STATE && sim.fault == POST_SHORT_READ))
         return (int) xfer->len - 1;
       sim.read_header = FALSE;
@@ -454,6 +555,16 @@ fake_tls_free (gpointer session G_GNUC_UNUSED)
 static void
 record_message (const char *domain, GLogLevelFlags level, const char *message, gpointer user)
 {
+  /* The simulated pre-state IRQ drops after 3.5 ms. Both modes must have
+   * completed exactly this exchange when logging each field/version event
+   * and again immediately before falling back to the normal reset. */
+#define ACK_BUS " irq sleep1000 irq sleep1000 irq sleep1000 irq sleep1000 irq" \
+                " irq sleep1000 irq write4 sleep10000 irq write8 sleep10000" \
+                " sleep1000 irq write4 sleep10000 irq write6 irq read4 sleep1500 read6"
+  if (sim.version_bus && sim.messages->len)
+    g_assert_cmpstr (sim.version_bus->str, ==, sim.fault == ACK_FIELDS ? ACK_BUS :
+                     ACK_BUS " irq read4 sleep1500 read26");
+#undef ACK_BUS
   (void) domain;
   (void) user;
   g_assert_cmpuint (level, ==, G_LOG_LEVEL_MESSAGE);
@@ -478,13 +589,13 @@ record_message (const char *domain, GLogLevelFlags level, const char *message, g
 static void
 expect_diagnostics (const Case *test, gboolean phases)
 {
-  const char *names[] = { "pre", "version", "after-version" };
-  const char *values[] = { test->pre, test->version, test->after };
+  const char *names[] = { "pre", "check", "version", "after-version" };
+  const char *values[] = { test->pre, phases ? test->check : NULL, test->version, test->after };
   guint count = 0;
   if (!phases && (g_strcmp0 (test->version, "ack-invalid") == 0 ||
                   g_strcmp0 (test->version, "irq-low") == 0 ||
                   g_strcmp0 (test->version, "reply-invalid") == 0))
-    values[1] = "invalid";
+    values[2] = "invalid";
   for (guint i = 0; i < G_N_ELEMENTS (names); i++)
     if (values[i])
       {
@@ -533,6 +644,7 @@ run_case (const Case *test, gboolean phases, gboolean fail_d5)
   const char *trace = success_trace;
   g_autoptr(GError) error = NULL;
   g_autoptr(GCancellable) cancellable = g_cancellable_new ();
+  g_autoptr(GString) version_bus = test->check ? g_string_new (NULL) : NULL;
   sim.dev = (FakeDevice) {
     .spi_fd = 42341, .irq_req = (struct gpiod_line_request *) &sim,
     .irq_events = (struct gpiod_edge_event_buffer *) &sim.reads,
@@ -541,8 +653,10 @@ run_case (const Case *test, gboolean phases, gboolean fail_d5)
   };
   sim.start = sim.now = test->fault == LATE ? 90 * G_USEC_PER_SEC : G_USEC_PER_SEC;
   sim.normal = g_string_new (NULL);
+  sim.version_bus = version_bus;
   sim.messages = g_ptr_array_new_with_free_func (g_free);
   sim.fault = test->fault;
+  sim.changes = test->changes;
   sim.fail_d5 = fail_d5 || test->fault == D5_FAIL;
   if (test->fault == CANCEL_INITIAL)
     g_cancellable_cancel (cancellable);

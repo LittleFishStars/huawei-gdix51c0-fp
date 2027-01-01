@@ -193,6 +193,31 @@ mrgf_query (const MrgfProbe *probe, guint8 packet[26])
 }
 
 #ifdef MRGF_VERSION_PHASES
+/* Both callers have already rejected a fixed-size, fully read packet. The
+ * decoder accepts a shorter checksummed prefix, but this probe needs the
+ * exact payload size. Once that matches, only the strict checksum can make
+ * the pinned wire validator fail. */
+static const char *
+mrgf_version_packet_failure (const guint8 *packet, gsize size, guint8 request, gboolean ack)
+{
+  guint16 declared = (guint16) packet[1] | ((guint16) packet[2] << 8);
+  const char *check;
+
+  if (declared != size - GOODIX_WIRE_COMMAND_HEADER_SIZE)
+    check = ack ? "ack-length" : "reply-length";
+  else if (!goodix_wire_validate_command (packet, size, FALSE, NULL))
+    check = ack ? "ack-checksum" : "reply-checksum";
+  else if (!ack || packet[0] != 0xb0)
+    check = ack ? "ack-command" : "reply-command";
+  else if (packet[GOODIX_WIRE_COMMAND_HEADER_SIZE] != request)
+    check = "ack-echo";
+  else
+    check = "ack-flags";
+
+  g_message ("mrgf-boot-v3 check=%s", check);
+  return ack ? "ack-invalid" : "reply-invalid";
+}
+
 #define MRGF_VERSION_INVALID(phase) phase
 #else
 #define MRGF_VERSION_INVALID(phase) "invalid"
@@ -227,7 +252,7 @@ mrgf_query_version (const MrgfProbe *probe)
     return failure;
   if (!goodix_wire_decode_command (ack, sizeof ack, FALSE, &cmd, &data, &len) ||
       cmd != 0xb0 || len != 2 || data[0] != request[0] || data[1] != 7)
-    return MRGF_VERSION_INVALID ("ack-invalid");
+    return MRGF_VERSION_INVALID (mrgf_version_packet_failure (ack, sizeof ack, request[0], TRUE));
 
   level = gpiod_line_request_get_value (probe->irq, probe->offset);
   if (level != GPIOD_LINE_VALUE_ACTIVE)
@@ -237,7 +262,7 @@ mrgf_query_version (const MrgfProbe *probe)
     return failure;
   if (!goodix_wire_decode_command (version, sizeof version, FALSE, &cmd, &data, &len) ||
       cmd != request[0] || len != sizeof version - GOODIX_WIRE_COMMAND_OVERHEAD)
-    return MRGF_VERSION_INVALID ("reply-invalid");
+    return MRGF_VERSION_INVALID (mrgf_version_packet_failure (version, sizeof version, request[0], FALSE));
   if (len != sizeof family + 5 || memcmp (data, family, sizeof family - 1) ||
       data[len - 1] != '\0')
     return "unsupported";
