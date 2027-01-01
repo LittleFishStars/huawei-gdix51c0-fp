@@ -6,6 +6,12 @@
 static guint messages;
 static char line[256];
 
+#ifdef MRGF_POV_COUNTERS
+#define ZERO_COUNTERS " procedure=0 touch_accident=0 up_stop=0 down_stop=0 sensor_timeout=0 master_timeout=0"
+#else
+#define ZERO_COUNTERS ""
+#endif
+
 static void
 record (const char *domain, GLogLevelFlags level, const char *message, gpointer unused)
 {
@@ -41,9 +47,9 @@ main (int argc, char **argv)
   guint8 data[22] = { [0] = 4, [2] = 0x30, [16] = 4, [17] = 0x25 };
   const char *invalid = "mrgf-boot-v1 state=invalid";
   const char *empty = "mrgf-boot-v1 state=v4 pov_valid=0 available=0 pov_count=3 "
-                      "cleared=0 wake_fp=0 wake_ec=0 captures=0";
+                      "cleared=0 wake_fp=0 wake_ec=0 captures=0" ZERO_COUNTERS;
   const char *sample = "mrgf-boot-v1 state=v4 pov_valid=1 available=2 pov_count=3 "
-                       "cleared=5 wake_fp=1 wake_ec=0 captures=4";
+                       "cleared=5 wake_fp=1 wake_ec=0 captures=4" ZERO_COUNTERS;
   g_log_set_handler (NULL, G_LOG_LEVEL_MESSAGE, record, NULL);
   g_unsetenv ("MRGF_BOOT_STATUS");
   encode (frame, data, 22, 0xae);
@@ -109,6 +115,32 @@ main (int argc, char **argv)
       data[13] = (i & 0xfc) | 1;
       encode (frame, data, 22, 0xae);
       expect (frame, 26, sample);
+    }
+  /* The counters alone never make a state eligible. Vary every bit of the
+   * packed touch counter and the unreported bytes alongside it. */
+  data[1] = 0;
+  data[2] = 0x30;
+  data[12] = data[13] = data[19] = 0;
+  data[3] = 254;
+  data[7] = 3;
+  data[10] = 5;
+  data[11] = 8;
+  data[14] = 255;
+  for (guint i = 0; i <= 255; i++)
+    {
+      data[5] = data[8] = data[15] = data[20] = data[21] = i;
+      encode (frame, data, 22, 0xae);
+      g_assert_false (mrgf_log_state ("mrgf-boot-v3 pre", frame, 26));
+      const char *base = "mrgf-boot-v3 pre=v4 pov_valid=0 available=0 pov_count=3 "
+                         "cleared=0 wake_fp=0 wake_ec=0 captures=0";
+#ifdef MRGF_POV_COUNTERS
+      g_autofree char *expected = g_strdup_printf ("%s procedure=255 touch_accident=%u up_stop=5 "
+                                                  "down_stop=8 sensor_timeout=254 master_timeout=3",
+                                                  base, i & 0x7fu);
+      g_assert_cmpstr (line, ==, expected);
+#else
+      g_assert_cmpstr (line, ==, base);
+#endif
     }
   return 0;
 }

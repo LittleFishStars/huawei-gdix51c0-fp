@@ -4,6 +4,19 @@
 
 #include "../../lib/goodix/common/goodix-wire.h"
 
+/* Keep the counters in the same record as their validated state. The layout
+ * follows goodix51c0_spi-reversing 6fbad93d, parse_mcu_state.py. None of
+ * these counters is a timestamp or an indication of the user's identity. */
+#ifdef MRGF_POV_COUNTERS
+#define MRGF_STATE_MESSAGE(b, format, ...) \
+  g_message (format " procedure=%u touch_accident=%u up_stop=%u down_stop=%u" \
+             " sensor_timeout=%u master_timeout=%u", __VA_ARGS__, \
+             (guint) (b)[14], (b)[5] & 0x7fu, (guint) (b)[10], (guint) (b)[11], \
+             (guint) (b)[3], (guint) (b)[7])
+#else
+#define MRGF_STATE_MESSAGE(b, format, ...) g_message (format, __VA_ARGS__)
+#endif
+
 /* The return value gates only a follow-up diagnostic query. */
 static gboolean
 mrgf_log_state (const char *label, const guint8 *packet, gsize size)
@@ -26,13 +39,15 @@ mrgf_log_state (const char *label, const guint8 *packet, gsize size)
       return FALSE;
     }
 
-  g_message ("%s=v4 pov_valid=%u available=%u pov_count=%u "
-             "cleared=%u wake_fp=%u wake_ec=%u captures=%u",
-             label, data[1] & 1u, data[2] & 15u, (guint) data[2] >> 4,
-             (guint) data[12], data[13] & 1u, (data[13] >> 1) & 1u,
-             (guint) data[19]);
+  MRGF_STATE_MESSAGE (data, "%s=v4 pov_valid=%u available=%u pov_count=%u "
+                      "cleared=%u wake_fp=%u wake_ec=%u captures=%u",
+                      label, data[1] & 1u, data[2] & 15u, (guint) data[2] >> 4,
+                      (guint) data[12], data[13] & 1u, (data[13] >> 1) & 1u,
+                      (guint) data[19]);
   return (data[1] & 1u) != 0 && (data[2] & 15u) != 0;
 }
+
+#undef MRGF_STATE_MESSAGE
 
 /* Observe only the first activation in the process. A retry cannot silently
  * replace the first state. The first boot probe is after open, before reset. */

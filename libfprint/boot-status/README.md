@@ -1,10 +1,44 @@
 # 观察 MateBook X Pro MRGF-XX 冷启动时的指纹读头状态
 
-**三次取得复位前读数的冷启动中，前两次有 3 帧可用，第三次为 0 帧。** 三次复位后的有效位和可用帧数均为 `0/0`。v2 那次用第二次触摸完成了正常登录。v3 那次在首次读数后 38.601 毫秒记录了 `version=invalid`。第三次在首次硬复位前已读到 `0/0`，驱动跳过了版本查询。[v3 实测时序](report.md#v3-冷启动实测) · [零帧实测](report.md#首次硬复位前读到零帧)
+**四次冷启动的首次硬复位前，可用帧数依次为 3、3、0、0。** 复位后四次均为 `pov_valid=0 available=0`。第一次靠第二次触摸登录，第二次复位前的版本查询返回 `invalid`。后两次首读已是零帧，驱动跳过了复位前版本查询。最近一次原请求已取消，登录发生在另一个会话。按一次电源键登录仍待验证。[v3 实测时序](report.md#v3-冷启动实测) · [首次零帧](report.md#首次硬复位前读到零帧) · [独立复测及显示切换](report.md#零帧后独立复测实测)
 
 实验要判断读头在一次**成功的版本查询之后、硬复位之前**是否仍报告开机采集可用。现有实机记录还缺少这个观察点。实验默认关闭，只接收状态、版本确认和版本应答。指纹图像仍由现有驱动在实时触摸后采集和比对。
 
-已有 v3 实测结果的机器可用[细分诊断包](#启用一次细分诊断)定位版本查询的失败步骤。若细分诊断选中的启动在首次硬复位前后都读到 `0/0`，可[复测一次](#零帧后复测一次)。
+**查看这次结果无需再安装或关机。** 73 复测已占用时，重复安装或关机不会再运行相同实验。已有新计数包的用户可以直接读取当前日志。把末尾的 `0` 换成 `-1` 可查看上一轮。这条命令使用普通账户的日志读取权限，不访问读头或私有回执。
+
+```bash
+/usr/bin/python3 -I -S -B "$HOME/.local/share/mrgf-fp-trials/mrgf-pov-counters.pyz" report --boot 0
+```
+
+需要对照历史条件时，可查看[首次零帧后的复测](#零帧后复测一次)、[细分诊断](#启用一次细分诊断)和[各类读数的含义](#判读版本查询前后的状态)。
+
+## 可选的一次开机采集计数诊断
+
+仅当打算在今后一次关机开机时记录[六项额外字段](#构建和检查)，才需要启用 72。它带有独立的细分库、服务配置和回执。旧日志里没有这些计数，启用后仍依靠实时触摸完成常规指纹比对。
+
+安装前保留原来的 73、74 配置及其已占用的回执。[安装器](trial/trial.py)核对两次记录的关联和独立性，检查旧版 v3 的状态，遇到待用名额、记录冲突或已有临时实验环境时停止。无需提供历史快照。安装只重载服务配置，不启动指纹服务。
+
+```bash
+sudo -- /usr/bin/python3 -I -S -B "$HOME/.local/share/mrgf-fp-trials/mrgf-pov-counters.pyz" install
+```
+
+显示“已就绪”后，可等到七天内下一次正常关机。等机器完全关机后，用已登记手指按一次电源键并松开。等自动请求结束，期间保持读头无接触。按平常方式进入桌面，记录是否有第二次触摸。以下命令仅查看这次选中的调用，报告隐藏启动和服务调用标识。
+
+```bash
+sudo -- /usr/bin/python3 -I -S -B /opt/mrgf-fp-pov-counters/report.py --selected-counters
+```
+
+安装当次启动、普通重启、关机证据不明、开机已满 90 秒或 Linux SPI 消息计数非零时跳过。选择脚本先持久记录名额，再发布临时环境。即使中断发生在这两步之间，也不会重试。`mrgf-fp-pov-counters environment published` 只确认环境已发布，还需核对同一次调用的驱动记录。旧格式的状态不作为 72 的计数结果。
+
+用 `status` 查看状态。需要撤销时单独运行 `disable`，它只撤下 72 配置，保留已有回执。重复安装沿用原截止时间，已撤销或已占用的名额不会重新启用。[72 服务配置](trial/72-mrgf-fp-pov-counters.conf) · [隔离验证](report.md#独立计数包的离线验证)
+
+```bash
+sudo -- /usr/bin/python3 -I -S -B "$HOME/.local/share/mrgf-fp-trials/mrgf-pov-counters.pyz" status
+```
+
+```bash
+sudo -- /usr/bin/python3 -I -S -B "$HOME/.local/share/mrgf-fp-trials/mrgf-pov-counters.pyz" disable
+```
 
 ## 零帧后复测一次
 
@@ -73,10 +107,22 @@ bash libfprint/boot-status/build.sh "$work/build"
 
 [构建脚本](build.sh) 校验两份固定版本的源码，应用项目补丁和[观察补丁](observe.patch)，在 `$work/build` 下生成 `libfprint-2.so.2`。脚本不安装库或访问读头。离线重建可将 `FP_ARCHIVES` 设为存放上次构建的 `exact.tar.gz` 和 `source.tar.gz` 的目录绝对路径。
 
-在同一个 shell 可以生成细分诊断库。两种构建执行相同的设备读写，使用相同的等待预算和校验条件。各安装包按独立的固定摘要校验相应的库。
+在同一个 shell 可按需生成细分诊断库或带额外计数的细分诊断库。三种构建执行相同的设备读写，使用相同的等待预算和校验条件。各安装包按独立的固定摘要校验相应的库。
 
 ```bash
 bash libfprint/boot-status/build.sh --version-phases "$work/version-phases"
+bash libfprint/boot-status/build.sh --pov-counters "$work/pov-counters"
+```
+
+`--pov-counters` 只在已通过校验的 22 字节 v4 状态行末追加六个数值，不追加查询。按[公开解析器的字段布局](https://github.com/lexakimov/goodix51c0_spi-reversing/blob/6fbad93d56bce76a84acd630e49eec4cabe11f50/parse_mcu_state.py#L11-L55)，`procedure` 是开机采集流程值，`touch_accident` 取疑似意外触摸计数的低七位，`up_stop` 和 `down_stop` 是系统启动和关机相关的停止计数，`sensor_timeout` 和 `master_timeout` 是传感器数据中断和主机通信相关的超时计数。本机各值何时累加、清零或跨复位保留仍待实测。旧日志没有这些值。任何一个值都不足以确认采集时间、样本来源或身份。
+
+如需自行生成 72 包，在上面的计数构建完成后执行。已有同名文件时制包器会停止。
+
+```bash
+umask 077
+mkdir -p -- "$HOME/.local/share/mrgf-fp-trials"
+python3 -I -S -B libfprint/boot-status/trial/trial.py pack --pov-counters \
+    "$work/pov-counters/libfprint-2.so.2" "$HOME/.local/share/mrgf-fp-trials/mrgf-pov-counters.pyz"
 ```
 
 构建会运行[状态解析测试](test-boot-status.c)、[复位前查询测试](test-before-reset.c)、[执行真实启动探测函数的模拟总线测试](test-version-probe.py)、[模拟日志测试](test-report.py)、[单次选择测试](trial/test-select.py)、[安装和撤销测试](trial/test-manage.py)及 Meson 的 `unit-tests`、`data` 套件。模拟总线除合成报文外，还使用公开记录中的版本确认和回复样例。日志测试只需 Python 3.10 及以上版本，可以单独运行。[公开报文样例](https://github.com/lexakimov/goodix51c0_spi-reversing/blob/6fbad93d56bce76a84acd630e49eec4cabe11f50/PROTOCOL.md#L248-L291)
@@ -173,7 +219,9 @@ sudo /usr/bin/python3 -I -S -B "$HOME/.local/share/mrgf-fp-trials/mrgf-v3.pyz" d
 | `pre=v4` 有效位为 0 或可用数为 0，随后依次出现 `before-reset` 和可解析的 `state=v4` | 驱动跳过复位前版本查询。报告分别列出复位前和常规初始化时的有效位与可用帧数。 |
 | 其余情况，包括读状态出错、版本查询超时或复查失败 | 此次没有完整的复位前对照，报告保留未知结论。 |
 
-在实验分支的仓库根目录运行 `python3 -I -S -B libfprint/boot-status/report.py --boot 0`，即可用新版报告解读已保存的本次日志。换成 `--boot -1` 查看上一次。已交付包中的旧报告会列出同样的原始标记，遇到初始读数 `0/0` 时结尾仍显示 `comparison unknown`。[首次硬复位前读到零帧的实测](report.md#首次硬复位前读到零帧)
+在实验分支的仓库根目录运行 `python3 -I -S -B libfprint/boot-status/report.py --boot 0`，即可用新版报告解读已保存的本次日志。换成 `--boot -1` 查看上一次。部分早期安装包中的旧报告会列出同样的原始标记，遇到初始读数 `0/0` 时结尾仍显示 `comparison unknown`。[首次硬复位前读到零帧的实测](report.md#首次硬复位前读到零帧)
+
+新版 `--boot` 同时支持旧状态和带完整六项计数的状态。同一序列混用两种格式时不做对照。若同一启动有唯一一条可识别的 PID 1 启动耗时记录和明确的 v4 首读，报告将固件、引导器耗时与 Linux 首读时刻相加。这个估算从固件计时起点算起，物理按键时刻未知。缺项、重复或不支持的时间格式会省略估算，当前只识别指定英文秒和毫秒格式。`greeter-session-cancelled` 只表示登录器收到了取消会话的成功答复，不说明后续登录方式。
 
 这些读数只涉及 MCU 声明的状态。若以后要区分本次按键采集与上次残留，可在独立安排的实验中对照裸指按键和无皮肤接触的按键。未登记的手指也可能产生有效采集，需留给身份比对时作阴性对照。最终验收需要有依据地将合格帧关联到本次启动，并由现有匹配器用已登记与未登记的手指分别得到匹配与未匹配。
 

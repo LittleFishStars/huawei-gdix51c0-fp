@@ -154,6 +154,7 @@ def main():
         for mode, defines in (
             ("default", ()),
             ("version-phases", ("-DMRGF_VERSION_PHASES",)),
+            ("pov-counters", ("-DMRGF_VERSION_PHASES", "-DMRGF_POV_COUNTERS")),
         ):
             binary = directory / f"test-{mode}"
             subprocess.run(["cc", *defines, *compiler_args, "-o", binary], check=True)

@@ -6,13 +6,13 @@ umask 077
 ulimit -c 0
 export LC_ALL=C.UTF-8 GIT_TERMINAL_PROMPT=0
 here=$(dirname "$(realpath -e -- "$0")")
-version_phases=false
-if [[ ${1-} == --version-phases ]]; then
-    version_phases=true
-    shift
-fi
-if (( $# != 1 )); then
-    printf 'Usage: %s [--version-phases] <fresh-dir>\n' "$0" >&2
+diagnostic_flags=''
+case ${1-} in
+    --version-phases) diagnostic_flags=' -DMRGF_VERSION_PHASES'; shift ;;
+    --pov-counters) diagnostic_flags=' -DMRGF_VERSION_PHASES -DMRGF_POV_COUNTERS'; shift ;;
+esac
+if (( $# != 1 )) || [[ $1 == -* ]]; then
+    printf 'Usage: %s [--version-phases|--pov-counters] <fresh-dir>\n' "$0" >&2
     exit 2
 fi
 [[ $EUID != 0 && ! -e $1 && ! -L $1 ]]
@@ -60,6 +60,9 @@ compile_test() {
 compile_test -o test-status "$here/test-boot-status.c"
 ./test-status
 ./test-status retry
+compile_test -DMRGF_POV_COUNTERS -o test-counters "$here/test-boot-status.c"
+./test-counters
+./test-counters retry
 compile_test -o test-before-reset "$here/test-before-reset.c" \
     -Wl,--wrap={write,ioctl,clock_gettime,g_get_real_time,g_usleep,g_file_get_contents,gpiod_line_request_get_value}
 for mode in pre-only v1 other late silent invalid valid; do
@@ -70,9 +73,7 @@ python3 -I -S -B "$here/test-report.py"
 python3 -I -S -B "$here/trial/test-select.py"
 python3 -I -S -B "$here/trial/test-manage.py"
 export CFLAGS="-march=x86-64 -mtune=generic -O2 -pipe -fno-plt -fexceptions -Wp,-D_FORTIFY_SOURCE=3 -Wformat -Werror=format-security -fstack-protector-strong -fstack-clash-protection -fcf-protection -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer -ffile-prefix-map=$PWD=/usr/src/fp-status -flto=auto"
-if [[ $version_phases == true ]]; then
-    CFLAGS+=' -DMRGF_VERSION_PHASES'
-fi
+CFLAGS+="$diagnostic_flags"
 export CXXFLAGS="$CFLAGS -Wp,-D_GLIBCXX_ASSERTIONS"
 export LDFLAGS='-Wl,-O1 -Wl,--sort-common -Wl,--as-needed -Wl,-z,relro -Wl,-z,now -Wl,-z,pack-relative-relocs -flto=auto'
 meson setup build src --buildtype=release --prefix=/usr -Ddoc=false -Dintrospection=false \

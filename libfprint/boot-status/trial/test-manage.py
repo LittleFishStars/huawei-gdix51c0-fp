@@ -59,6 +59,8 @@ def show(*profiles, merged=False):
         flag = " --version-phases" if profile is trial.PHASES else ""
         if profile is trial.RETRY:
             flag = " --retry-empty"
+        elif profile is trial.COUNTERS:
+            flag = " --pov-counters"
         commands += [
             exec_value(f"/usr/bin/rm -f -- {profile.entry}"),
             exec_value(f"{TIMEOUT} {profile.base}/select.sh{flag}"),
@@ -79,7 +81,7 @@ def show(*profiles, merged=False):
     )
 
 
-class Management(unittest.TestCase):
+class ManagedFixture(unittest.TestCase):
     profile = trial.V3
     fixture = selector.Selection
 
@@ -148,6 +150,8 @@ class Management(unittest.TestCase):
     def disable(self):
         trial.disable(self.profile, self.files)
 
+
+class Management(ManagedFixture):
     def test_payload_then_reload_then_atomic_arm(self):
         fs = self.fs
         self.assertIn("未安装", self.status())
@@ -763,7 +767,174 @@ class RetryManagement(unittest.TestCase):
                 self.action(trial.status)
 
 
+class CountersManagement(ManagedFixture):
+    profile = trial.COUNTERS
+    fixture = selector.CountersSelection
+
+    def setUp(self):
+        super().setUp()
+        fs = self.fs
+        self.enterContext(patch.object(trial, "LEGACY_ENTRY", fs.old))
+        self.older = (trial.RETRY, trial.PHASES, trial.V3)
+        fs.v3_claim(selector.INITIAL.replace("1", "5"))
+        for older, base, state, runtime in (
+            (trial.RETRY, fs.root / "retry-base", fs.retry_state, fs.retry_run),
+            (trial.PHASES, fs.phase_base, fs.phase_state, fs.phase_run),
+            (trial.V3, fs.v3_base, fs.v3_state, fs.v3_run),
+        ):
+            self.enterContext(
+                patch.multiple(
+                    older,
+                    base=base,
+                    state=state,
+                    drop=self.profile.drop.parent / older.drop.name,
+                    entry=runtime / "trial.env",
+                )
+            )
+            base.mkdir()
+            for path in (older.drop, base / older.drop.name):
+                path.write_bytes((HERE / older.drop.name).read_bytes())
+                path.chmod(0o644)
+        self.view = show(*self.older)
+
+    def systemctl(self, program, action, *args):
+        if action == "daemon-reload":
+            self.view = (
+                show(self.profile, *self.older)
+                if self.profile.drop.exists()
+                else show(*self.older)
+            )
+            return ""
+        return super().systemctl(program, action, *args)
+
+    def test_once_then_fallback_and_revoke_preserve_all_earlier_receipts(self):
+        fs = self.fs
+        saved = {
+            p: p.read_bytes()
+            for older in self.older
+            for p in (
+                older.drop,
+                older.state / "slot/used/boot",
+                older.state / "slot/used/invocation",
+            )
+        }
+        self.install()
+        self.resolve.assert_called_with([self.profile.base, trial.NORMAL])
+        self.assertIn("已就绪", self.status())
+        first = fs.armed.read_bytes()
+        self.now.return_value += 60
+        self.install()
+        self.assertEqual(first, fs.armed.read_bytes())
+        fs.skipped()
+        fs.boot.write_text(selector.BOOT + "\n")
+        fs.select()
+        self.assertEqual(fs.entry.readlink(), fs.env)
+        self.assertIn("--selected-counters", self.status())
+        fs.entry.unlink()
+        fs.spent()
+        self.disable()
+        self.install()
+        self.assertFalse(self.profile.drop.exists())
+        self.assertIn("已撤销", self.status())
+        self.assertTrue((fs.used / "boot").is_file())
+        self.assertEqual(saved, {p: p.read_bytes() for p in saved})
+
+    def test_pending_incomplete_or_busy_trials_prevent_install_before_writing(self):
+        for entry in (self.fs.old, self.fs.entry):
+            entry.symlink_to(self.fs.env)
+            with self.assertRaisesRegex(ValueError, "临时实验环境"):
+                self.install()
+            self.assertTrue(entry.is_symlink())
+            entry.unlink()
+        for older in self.older:
+            used = older.state / "slot/used"
+            for path in (used, used / "invocation", older.state / "slot"):
+                tmp = path.with_name(path.name + ".saved")
+                path.rename(tmp)
+                with self.assertRaises((ValueError, FileNotFoundError)):
+                    self.install()
+                tmp.rename(path)
+            fd = os.open(older.state, os.O_DIRECTORY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaises(BlockingIOError):
+                    self.install()
+            finally:
+                os.close(fd)
+            older.entry.parent.mkdir(exist_ok=True)
+            older.entry.symlink_to(self.fs.env)
+            with self.assertRaisesRegex(ValueError, "临时环境"):
+                self.install()
+            older.entry.unlink()
+        self.assertFalse(self.fs.state.exists())
+        self.assertFalse(self.profile.drop.exists())
+        self.run.assert_not_called()
+
+    def test_source_drift_and_activation_before_prior_completion(self):
+        fs = self.fs
+        for field in ("boot", "invocation"):
+            path = fs.retry_used / field
+            expected = path.read_bytes()
+            path.write_bytes((fs.phase_used / field).read_bytes())
+            with self.assertRaisesRegex(ValueError, "独立"):
+                self.install()
+            path.write_bytes(expected)
+        with self.assertRaisesRegex(ValueError, "只有零帧"):
+            trial.install(self.profile, self.files, snapshot="1")
+        self.assertFalse(fs.state.exists())
+        self.install()
+        for marker in (fs.retry_state / "source-boot", fs.state / "source-invocation"):
+            original = marker.read_bytes()
+            marker.write_bytes(b"changed\n")
+            for action in (self.status, self.install):
+                with self.assertRaises(ValueError):
+                    action()
+            marker.write_bytes(original)
+        self.disable()
+        fs.boot.write_text(selector.BOOT + "\n")
+        fs.skipped()
+
+    def test_interrupted_install_and_merged_systemd_order(self):
+        self.run.side_effect = [self.view, InterruptedError("daemon-reload")]
+        with self.assertRaises(InterruptedError):
+            self.install()
+        self.assertFalse(self.fs.armed.exists())
+        self.run.side_effect = self.systemctl
+        self.install()
+        for merged in (False, True):
+            self.view = show(self.profile, *self.older, merged=merged)
+            for profile in (self.profile, *self.older):
+                trial.check_loaded(profile)
+            self.assertIn("已就绪", self.status())
+        for stale in (
+            show(*self.older),
+            show(self.profile, trial.PHASES, trial.RETRY, trial.V3),
+            self.view.replace(" --pov-counters", ""),
+            self.view.replace(" --retry-empty", ""),
+            self.view + "\nEnvironmentFiles=/other (ignore_errors=yes)",
+        ):
+            self.view = stale
+            with self.assertRaises(ValueError):
+                self.status()
+
+
 class Bundles(unittest.TestCase):
+    def test_boot_report_does_not_require_install_or_read_receipts(self):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            archive = Path(tmp) / "offline.pyz"
+            trial.pack(trial.RETRY, None, archive)
+            with (
+                patch.dict(sys.modules, report=unittest.mock.Mock()),
+                patch.object(os, "geteuid", return_value=1000),
+                patch.object(
+                    trial, "payload", side_effect=AssertionError("no installation")
+                ),
+            ):
+                for args, boot in (([], "0"), (["--boot", "-2"], "-2")):
+                    with patch.object(sys, "argv", [str(archive), "report", *args]):
+                        trial.main()
+                    sys.modules["report"].main.assert_called_with(["--boot", boot])
+
     def test_retry_zip_contains_only_control_files(self):
         with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
             out = Path(tmp) / "retry.pyz"
@@ -792,7 +963,7 @@ class Bundles(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             library = root / trial.LIB
-            for profile in (trial.V3, trial.PHASES):
+            for profile in (trial.V3, trial.PHASES, trial.COUNTERS):
                 self.enterContext(
                     patch.object(
                         profile,
@@ -801,10 +972,16 @@ class Bundles(unittest.TestCase):
                     )
                 )
             self.enterContext(redirect_stdout(io.StringIO()))
-            for profile, other in ((trial.V3, trial.PHASES), (trial.PHASES, trial.V3)):
+            for profile, other in (
+                (trial.V3, trial.PHASES),
+                (trial.PHASES, trial.COUNTERS),
+                (trial.COUNTERS, trial.V3),
+            ):
                 # Give each archive the other profile's name, without a .pyz suffix.
                 output = root / other.name
                 flag = ["--version-phases"] if profile is trial.PHASES else []
+                if profile is trial.COUNTERS:
+                    flag = ["--pov-counters"]
                 args = [
                     str(HERE / "trial.py"),
                     "pack",

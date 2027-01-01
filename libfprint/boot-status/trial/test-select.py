@@ -52,6 +52,8 @@ class Selection(unittest.TestCase):
         self.phase_state = self.root / "phase-state"
         self.phase_run = self.root / "phase-run"
         self.phase_base = self.root / "phase-base"
+        self.retry_state = self.root / "retry-state"
+        self.retry_run = self.root / "retry-run"
         self.bin = self.root / "bin"
         for path in (
             self.base,
@@ -107,6 +109,8 @@ class Selection(unittest.TestCase):
             "/opt/mrgf-fp-version-phases": self.phase_base,
             "/var/lib/mrgf-fp-version-phases": self.phase_state,
             "/run/mrgf-fp-version-phases": self.phase_run,
+            "/var/lib/mrgf-fp-retry-empty": self.retry_state,
+            "/run/mrgf-fp-retry-empty": self.retry_run,
             "/etc/systemd/system/fprintd.service.d/75-mrgf-fp-version.conf": self.v3_drop,
             "/run/mrgf-fp-status/trial.env": self.old,
             "/proc/sys/kernel/random/boot_id": self.boot,
@@ -133,7 +137,7 @@ class Selection(unittest.TestCase):
             "PATH=/usr/bin ", f"PATH={shell(self.bin)}:/usr/bin "
         )
         self.assertNotRegex(
-            selector.replace("/dev/fd/$v3_lock", "").replace("/dev/fd/$phase_lock", ""),
+            selector.replace("/dev/fd/$v3_lock", "").replace("/dev/fd/$lock", ""),
             r"(?<![\w/])/(?:dev|etc|opt|proc|run|sys|var)/",
         )
         self.script.write_text(selector)
@@ -735,6 +739,87 @@ class RetrySelection(PhaseSelection):
         self.skipped()
 
     def test_parent_changed_after_reservation_prevents_publication(self):
+        executable(self.bin / "sync", f"touch {shell(self.phase_state / 'disabled')}")
+        self.assertEqual(self.select(), b"")
+        self.spent()
+
+
+class CountersSelection(PhaseSelection):
+    arguments = ("--pov-counters",)
+
+    def setUp(self):
+        super().setUp()
+        self.armed.chmod(0o600)
+        self.phase_used = self.phase_state / "slot/used"
+        self.retry_used = self.retry_state / "slot/used"
+        for used, runtime, saved, boot, invocation in (
+            (self.retry_used, self.retry_run, self.state, INITIAL, "f" * 32),
+            (
+                self.phase_used,
+                self.phase_run,
+                self.retry_state,
+                INITIAL.replace("1", "4"),
+                "e" * 32,
+            ),
+        ):
+            for directory in (used.parent.parent, used.parent, used, runtime):
+                directory.mkdir(mode=0o700)
+            for field, value in (("boot", boot), ("invocation", invocation)):
+                self.record(used / field, value)
+                self.record(saved / f"source-{field}", value)
+
+    def test_counters_use_own_library_and_predecessors_stay_spent(self):
+        paths = [
+            p for used in (self.phase_used, self.retry_used) for p in used.iterdir()
+        ]
+        before = {p: p.read_bytes() for p in paths}
+        self.assertFalse(self.phase_base.exists())
+        self.assertEqual(self.select(), b"mrgf-fp-pov-counters environment published\n")
+        self.assertEqual(self.entry.readlink(), self.env)
+        self.entry.unlink()
+        self.spent()
+        self.assertEqual(before, {p: p.read_bytes() for p in paths})
+
+    def test_both_prior_receipts_must_still_match(self):
+        for used, runtime, saved in (
+            (self.phase_used, self.phase_run, self.retry_state),
+            (self.retry_used, self.retry_run, self.state),
+        ):
+            parent = used.parent.parent
+            fd = os.open(parent, os.O_DIRECTORY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.skipped()
+            finally:
+                os.close(fd)
+            for path in (parent / "disabled", runtime / "trial.env"):
+                path.touch()
+                self.skipped()
+                path.unlink()
+            for path in (
+                used / "boot",
+                used / "invocation",
+                saved / "source-boot",
+                saved / "source-invocation",
+            ):
+                data = path.read_bytes()
+                path.unlink()
+                self.skipped()
+                self.record(path, BOOT if "boot" in path.name else "3" * 32)
+                self.skipped()
+                path.write_bytes(data)
+                path.chmod(0o644)
+                self.skipped()
+                path.chmod(0o600)
+        self.assertFalse(self.args.exists())
+
+    def test_prior_environment_or_receipt_changed_during_selection(self):
+        self.journal_reply(
+            f"touch {shell(self.retry_run / 'trial.env')}\necho poweroff.target"
+        )
+        self.skipped()
+        (self.retry_run / "trial.env").unlink()
+        self.journal_reply()
         executable(self.bin / "sync", f"touch {shell(self.phase_state / 'disabled')}")
         self.assertEqual(self.select(), b"")
         self.spent()

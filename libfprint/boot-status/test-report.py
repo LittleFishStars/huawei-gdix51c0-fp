@@ -19,6 +19,9 @@ BOOT = "01234567-89ab-4cde-8fab-0123456789ab"
 BOOT_ID = BOOT.replace("-", "")
 INVOCATION = "fedcba9876543210fedcba9876543210"
 FIELDS = "pov_count=3 cleared=0 wake_fp=1 wake_ec=0 captures=0"
+COUNTERS = " procedure=255 touch_accident=127 up_stop=1 down_stop=2 sensor_timeout=0 master_timeout=3"
+CANCEL = "[DBG] [greeter-surface] greetd reply to cancel_session: success"
+STARTUP = "Startup finished in 7.987s (firmware) + 8.589s (loader) + 960ms (kernel) + 4.108s (initrd) + 6.651s (userspace) = 28.297s."
 PRE = f"mrgf-boot-v2 pre=v4 pov_valid=1 available=2 {FIELDS}"
 RESET = "mrgf-boot-v1 stage=before-reset"
 POST = f"mrgf-boot-v1 state=v4 pov_valid=0 available=0 {FIELDS}"
@@ -66,7 +69,138 @@ def sequence(*messages):
     return [row(text, stamp) for stamp, text in enumerate(messages, start=1)]
 
 
+def startup(text=STARTUP, **changes):
+    return {
+        "MESSAGE": text,
+        "MESSAGE_ID": "b07a249cd024414a82dd00cd181378ff",
+        "_PID": "1",
+        "_EXE": "/usr/lib/systemd/systemd",
+        "_BOOT_ID": BOOT_ID,
+        "__MONOTONIC_TIMESTAMP": "11720178",
+        **changes,
+    }
+
+
 class BootReport(unittest.TestCase):
+    def test_cancel_is_a_greeter_event_only(self):
+        for exe in (
+            "/usr/bin/noctalia-greeter",
+            "/opt/noctalia-fingerprint/noctalia-greeter",
+        ):
+            events = [
+                row("startup fingerprint request started", 14_151_097, _EXE=exe),
+                row(CANCEL, 22_730_025, _EXE=exe),
+                row("greetd: create_session for PRIVATE", 22_773_177, _EXE=exe),
+                row(
+                    "[INF] [greeter-surface] authentication successful",
+                    22_800_589,
+                    _EXE=exe,
+                ),
+            ]
+            output = render(*events)
+            self.assertIn("22.730s  greeter-session-cancelled", output)
+            for text in (
+                "PRIVATE",
+                "authentication successful",
+                "conversation-accepted",
+                "conversation-ended",
+            ):
+                self.assertNotIn(text, output)
+            output = render(
+                row(CANCEL + " PRIVATE", 1, _EXE=exe),
+                row(CANCEL.replace("success", "failure"), 2, _EXE=exe),
+                row(CANCEL, 3, _EXE="/tmp/noctalia-greeter"),
+                row(CANCEL, 4),
+                row(CANCEL, 120_000_001, _EXE=exe),
+            )
+            self.assertNotIn("cancelled", output)
+            self.assertNotIn("PRIVATE", output)
+
+    def test_timing_includes_firmware_and_loader_from_same_boot(self):
+        for pre in (PRE, PRE3, EMPTY_PRE3, EMPTY_PRE3 + COUNTERS):
+            rows = [row(pre, 14_760_690, _BOOT_ID=BOOT_ID)]
+            output = render(startup(), *rows)
+            self.assertIn("pre-reset record: 31.34s", output)
+            self.assertIn("firmware 7.987s + loader 8.589s + Linux 14.761s", output)
+            self.assertIn("Physical button time unknown", output)
+            self.assertNotIn(BOOT_ID, output)
+            self.assertNotIn(STARTUP, output)
+        shorter = STARTUP.replace("7.987s", "7s").replace("4.108s (initrd) + ", "")
+        self.assertIn("pre-reset record: 30.35s", render(*rows, startup(shorter)))
+
+    def test_ambiguous_timing_never_supplies_a_button_time(self):
+        rows = selected_rows(EMPTY_PRE3, RESET, POST, WAIT)
+        for extra in (
+            [],
+            [startup(), startup()],
+            [startup(_BOOT_ID="a" * 32)],
+            [startup(_PID="2")],
+            [startup(_EXE="/tmp/systemd")],
+            [startup(MESSAGE_ID="f" * 32)],
+            [startup(_BOOT_ID=None)],
+            [startup(STARTUP.replace("7.987s", "0s"))],
+            [startup(STARTUP.replace("8.589s", "nan"))],
+            [startup(STARTUP + " PRIVATE")],
+            [startup([1, 2])],
+        ):
+            output = render(*extra, *rows)
+            self.assertNotIn("Estimated time", output)
+            self.assertNotIn("PRIVATE", output)
+            self.assertIn("Pre-reset version query skipped", output)
+        for bad in (
+            [],
+            rows[1:],
+            [*rows, rows[0]],
+            [dict(rows[0], MESSAGE="mrgf-boot-v3 pre=timeout")],
+            [rows[0], dict(rows[1], _BOOT_ID="a" * 32)],
+            [rows[0], dict(rows[1], _PID="2")],
+            [rows[0], dict(rows[1], _SYSTEMD_INVOCATION_ID="other")],
+        ):
+            self.assertNotIn("Estimated time", render(startup(), *bad))
+
+    def test_cross_boot_records_do_not_supply_a_comparison(self):
+        rows = selected_rows(EMPTY_PRE3, RESET, POST)
+        for boot in (None, "a" * 32):
+            output = render(startup(), rows[0], dict(rows[1], _BOOT_ID=boot), rows[2])
+            self.assertIn("Inconsistent driver boot", output)
+            self.assertNotIn("query skipped", output)
+            self.assertNotIn("Estimated time", output)
+
+    def test_counters_do_not_change_state_comparisons(self):
+        for messages, expected in (
+            ((EMPTY_PRE3, RESET, POST, WAIT), "Pre-reset version query skipped."),
+            ((PRE3, VERSION3, AFTER3, RESET, POST), "available=3->2"),
+            ((PRE3, VERSION + "irq-low", RESET, POST), "IRQ was sampled low"),
+            ((PRE, RESET, POST), "available=2->0"),
+        ):
+            extended = [m + COUNTERS if "=v4 " in m else m for m in messages]
+            output = render(*sequence(*extended))
+            self.assertIn(expected, output)
+            self.assertEqual(output.count(COUNTERS), sum("=v4 " in m for m in messages))
+            self.assertEqual(output.replace(COUNTERS, ""), render(*sequence(*messages)))
+        mixed = render(*sequence(EMPTY_PRE3 + COUNTERS, RESET, POST))
+        self.assertIn("Inconsistent MCU state formats", mixed)
+        self.assertNotIn("query skipped", mixed)
+
+    def test_extended_state_whitelist_requires_all_six_fields(self):
+        for suffix in (
+            COUNTERS + " PRIVATE",
+            COUNTERS + COUNTERS,
+            COUNTERS.replace("=127", "=128"),
+            COUNTERS.replace("=255", "=256"),
+            COUNTERS.replace("=127", "=007"),
+            COUNTERS.replace("=1 ", "=-1 "),
+            COUNTERS.replace(" up_stop=1", ""),
+            COUNTERS.replace("=3", "=256"),
+            COUNTERS.replace("=0 ", "=256 "),
+        ):
+            output = render(*sequence(EMPTY_PRE3 + suffix, RESET, POST))
+            self.assertNotIn("procedure=", output)
+            self.assertNotIn("PRIVATE", output)
+            self.assertNotIn("query skipped", output)
+        for marker in (VERSION3, WAIT, CONTACT, RESET, "mrgf-boot-v3 pre=invalid"):
+            self.assertNotIn("procedure=", render(row(marker + COUNTERS, 1)))
+
     def test_ordered(self):
         pre, reset, post = row(PRE, 10), row(RESET, 11), row(POST, 12)
         greeter = row(
@@ -433,7 +567,7 @@ class BootReport(unittest.TestCase):
         pattern = next(
             arg.removeprefix("--grep=") for arg in current if arg.startswith("--grep=")
         )
-        for marker in (RESET, PRE, PRE3, VERSION3, AFTER3):
+        for marker in (RESET, PRE, PRE3, VERSION3, AFTER3, CANCEL, STARTUP):
             self.assertRegex(marker, pattern)
 
 
@@ -456,6 +590,7 @@ class ReceiptReport(unittest.TestCase):
         self.slot = Path(tmp.name) / "state/slot/used"
         self.phases_slot = Path(tmp.name) / "phases/slot/used"
         self.retry_slot = Path(tmp.name) / "retry/slot/used"
+        self.counters_slot = Path(tmp.name) / "counters/slot/used"
         self.boot = self.slot / "boot"
         self.invocation = self.slot / "invocation"
         receipt = patch.dict(
@@ -463,6 +598,7 @@ class ReceiptReport(unittest.TestCase):
             SELECTED_SLOT=self.slot,
             PHASES_SLOT=self.phases_slot,
             RETRY_SLOT=self.retry_slot,
+            COUNTERS_SLOT=self.counters_slot,
         )
         receipt.start()
         self.addCleanup(receipt.stop)
@@ -509,7 +645,7 @@ class SelectedReport(ReceiptReport):
         common = ["/usr/bin/journalctl", "--no-pager", "--quiet"]
         fields = [
             "--output=json",
-            "--output-fields=MESSAGE,_EXE,_SYSTEMD_UNIT,UNIT,JOB_RESULT,_PID,_SYSTEMD_INVOCATION_ID,_BOOT_ID",
+            "--output-fields=MESSAGE,_EXE,_SYSTEMD_UNIT,UNIT,JOB_RESULT,_PID,_SYSTEMD_INVOCATION_ID,_BOOT_ID,MESSAGE_ID",
         ]
         previous_cmd, current_cmd = (call.args[0] for call in self.run.call_args_list)
         self.assertEqual(
@@ -529,12 +665,18 @@ class SelectedReport(ReceiptReport):
                 *common,
                 f"--boot={BOOT_ID}",
                 *fields,
-                "--grep=mrgf-boot-v[123] |startup fingerprint |presented first frame",
+                (
+                    "--grep=mrgf-boot-v[123] |startup fingerprint |presented first frame|"
+                    "greetd reply to cancel_session: success|^Startup finished in "
+                ),
                 "_SYSTEMD_UNIT=fprintd.service",
                 "_EXE=/usr/lib/fprintd",
                 f"_SYSTEMD_INVOCATION_ID={INVOCATION}",
                 "+",
                 "_COMM=noctalia-greete",
+                "+",
+                "_PID=1",
+                "MESSAGE_ID=b07a249cd024414a82dd00cd181378ff",
             ],
         )
 
@@ -786,6 +928,8 @@ class SelectedReport(ReceiptReport):
             ("--selected", "--selected-phases"),
             ("--selected-retry", "--selected-phases"),
             ("--selected-retry", "--boot", "0"),
+            ("--selected-counters", "--selected-retry"),
+            ("--selected-counters", "--boot", "0"),
         ):
             with (
                 self.subTest(args=args),
@@ -813,6 +957,37 @@ class RetryReport(ReceiptReport):
             journal_result(rows),
         ]
         return script["require_empty_phases_boot"]()
+
+    def test_extra_counters_never_qualify_for_old_receipts(self):
+        self.write_receipt(self.phases_slot)
+        for pre, post in (
+            (EMPTY_PRE3 + COUNTERS, POST),
+            (EMPTY_PRE3, POST + COUNTERS),
+            (EMPTY_PRE3 + COUNTERS, POST + COUNTERS),
+        ):
+            rows = selected_rows(pre, RESET, post, WAIT)
+            with self.assertRaises(ValueError):
+                self.verify(rows)
+            output = self.selected(*rows, phases=True)
+            self.assertNotIn("procedure=", output)
+            self.assertNotIn("query skipped", output)
+
+    def test_selected_timing_and_cancellation_ignore_foreign_boot(self):
+        self.write_receipt(self.phases_slot)
+        rows = selected_rows(EMPTY_PRE3, RESET, POST, WAIT)
+        cancel = row(
+            CANCEL, 22_730_025, _EXE="/usr/bin/noctalia-greeter", _BOOT_ID=BOOT_ID
+        )
+        output = self.selected(
+            startup(), *rows, cancel, dict(cancel, _BOOT_ID="b" * 32), phases=True
+        )
+        self.assertEqual(output.count("greeter-session-cancelled"), 1)
+        self.assertIn("pre-reset record: 16.58s", output)
+        self.assertIn("Pre-reset version query skipped", output)
+        self.assertNotIn(
+            "Estimated time",
+            self.selected(startup(_BOOT_ID="a" * 32), *rows, phases=True),
+        )
 
     def test_requires_the_phases_receipt_and_two_real_zero_readings(self):
         self.write_receipt()
@@ -929,6 +1104,65 @@ class RetryReport(ReceiptReport):
             journal_result(selected_rows(*FAILED_EXCHANGE)),
         ]
         self.assertIn("Legacy v3", self.cli("--selected-retry"))
+
+
+class CountersReport(ReceiptReport):
+    def test_counters_receipt_uses_one_invocation_and_hides_receipt_ids(self):
+        self.assertEqual(
+            script["COUNTERS_SLOT"], "/var/lib/mrgf-fp-pov-counters/slot/used"
+        )
+        self.write_receipt(self.retry_slot, invocation="b" * 32)
+        self.assertIn("No POV counters", self.cli("--selected-counters"))
+        self.run.assert_not_called()
+        self.write_receipt(self.counters_slot)
+        other = selected_rows(*FAILED_EXCHANGE, invocation="b" * 32)
+        rows = selected_rows(EMPTY_PRE3 + COUNTERS, RESET, POST + COUNTERS, WAIT)
+        self.run.side_effect = [
+            journal_result(),
+            journal_result([startup(), *other, *rows]),
+        ]
+        text = self.cli("--selected-counters")
+        self.assertEqual(text.count(COUNTERS), 2)
+        self.assertIn("query skipped", text)
+        self.assertIn("Estimated time", text)
+        for value in (BOOT_ID, INVOCATION, "version=invalid"):
+            self.assertNotIn(value, text)
+        query = self.run.call_args.args[0]
+        self.assertIn(f"--boot={BOOT_ID}", query)
+        self.assertIn(f"_SYSTEMD_INVOCATION_ID={INVOCATION}", query)
+
+    def test_selected_modes_never_substitute_one_anothers_state_format(self):
+        for slot in (self.slot, self.phases_slot, self.retry_slot, self.counters_slot):
+            self.write_receipt(slot)
+        for flag in ("--selected", "--selected-phases", "--selected-retry"):
+            rows = selected_rows(EMPTY_PRE3 + COUNTERS, RESET, POST + COUNTERS)
+            self.run.side_effect = [journal_result(), journal_result(rows)]
+            output = self.cli(flag)
+            self.assertNotIn("query skipped", output)
+            self.assertNotIn("procedure=", output)
+        for pre, post in (
+            (EMPTY_PRE3, POST),
+            (EMPTY_PRE3 + COUNTERS, POST),
+            (EMPTY_PRE3, POST + COUNTERS),
+        ):
+            self.run.side_effect = [
+                journal_result(),
+                journal_result(selected_rows(pre, RESET, post)),
+            ]
+            output = self.cli("--selected-counters")
+            self.assertIn("Result unknown", output)
+            self.assertNotIn("query skipped", output)
+
+    def test_counters_report_preserves_valid_and_failed_version_exchanges(self):
+        self.write_receipt(self.counters_slot)
+        for version, expected in (
+            ((VERSION3, AFTER3 + COUNTERS), "available=3->2"),
+            ((CHECK + "ack-echo", VERSION + "ack-invalid"), "did not echo"),
+            ((VERSION + "irq-low",), "IRQ was sampled low"),
+        ):
+            rows = selected_rows(PRE3 + COUNTERS, *version, RESET, POST + COUNTERS)
+            self.run.side_effect = [journal_result(), journal_result(rows)]
+            self.assertIn(expected, self.cli("--selected-counters"))
 
 
 class PhasesReport(ReceiptReport):

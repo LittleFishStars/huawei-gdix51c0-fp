@@ -64,7 +64,12 @@ typedef struct {
   PacketChanges changes;
 } Case;
 
-#define COUNTERS " pov_count=3 cleared=0 wake_fp=0 wake_ec=0 captures=0"
+#ifdef MRGF_POV_COUNTERS
+#define EXTRA_COUNTERS " procedure=2 touch_accident=6 up_stop=7 down_stop=8 sensor_timeout=4 master_timeout=5"
+#else
+#define EXTRA_COUNTERS ""
+#endif
+#define COUNTERS " pov_count=3 cleared=0 wake_fp=0 wake_ec=0 captures=0" EXTRA_COUNTERS
 #define HAS_DATA "v4 pov_valid=1 available=2" COUNTERS
 #define EMPTY "v4 pov_valid=0 available=0" COUNTERS
 #define VERIFY FPI_DEVICE_ACTION_VERIFY
@@ -390,6 +395,12 @@ fill_body (Packet packet, guint8 *body, guint size)
     {
       gboolean pre = packet == PRE_STATE;
       gboolean empty = pre ? sim.fault == PRE_EMPTY : sim.fault == STATE_LOST;
+      data[3] = 4;
+      data[5] = 0x86;
+      data[7] = 5;
+      data[10] = 7;
+      data[11] = 8;
+      data[14] = 2;
       if (empty || (pre && sim.fault == PRE_NO_FLAG))
         data[1] = 0;
       if (empty || (pre && sim.fault == PRE_NO_COUNT))
@@ -728,7 +739,7 @@ main (int argc, char **argv)
       return 0;
     }
   g_assert_true (argc == 3 || argc == 4);
-  gboolean phases = strcmp (argv[1], "version-phases") == 0;
+  gboolean phases = strcmp (argv[1], "version-phases") == 0 || strcmp (argv[1], "pov-counters") == 0;
   g_assert_true (phases || strcmp (argv[1], "default") == 0);
   if (argc == 4)
     g_assert_cmpstr (argv[3], ==, "--fail-d5");

@@ -14,6 +14,7 @@ from typing import NamedTuple
 SELECTED_SLOT = "/var/lib/mrgf-fp-version-trial/slot/used"
 PHASES_SLOT = "/var/lib/mrgf-fp-version-phases/slot/used"
 RETRY_SLOT = "/var/lib/mrgf-fp-retry-empty/slot/used"
+COUNTERS_SLOT = "/var/lib/mrgf-fp-pov-counters/slot/used"
 BOOT_RECEIPT = rb"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\n"
 INVOCATION_RECEIPT = rb"[0-9a-f]{32}\n"
 NO_V3_READING = (
@@ -37,6 +38,11 @@ BYTE = r"(?:[0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])"
 FIELDS = re.compile(
     rf"v4 pov_valid=([01]) available=({NIBBLE}) pov_count={NIBBLE}"
     rf" cleared={BYTE} wake_fp=[01] wake_ec=[01] captures={BYTE}"
+)
+COUNTER_STATE = re.compile(
+    rf"(?:{PRE}|{V3_PRE}|{AFTER_VERSION}|{POST}){FIELDS.pattern}"
+    rf" procedure={BYTE} touch_accident=(?:[0-9]|[1-9][0-9]|1[01][0-9]|12[0-7])"
+    rf" up_stop={BYTE} down_stop={BYTE} sensor_timeout={BYTE} master_timeout={BYTE}"
 )
 STATE = rf"(?:invalid|unsupported version={BYTE}|{FIELDS.pattern})"
 V3_STATE = rf"(?:skipped|operation|cancelled|io|busy|timeout|header|{STATE})"
@@ -77,6 +83,19 @@ GREETER = {
     "startup fingerprint conversation accepted by greetd": "conversation-accepted",
     "startup fingerprint conversation ended without login": "conversation-ended",
 }
+GREETER_CANCEL = "[DBG] [greeter-surface] greetd reply to cancel_session: success"
+STARTUP_ID = "b07a249cd024414a82dd00cd181378ff"  # SD_MESSAGE_STARTUP_FINISHED
+SECONDS = r"[0-9]{1,3}(?:\.[0-9]{1,3})?"
+STARTUP = re.compile(
+    rf"Startup finished in ({SECONDS})s \(firmware\) \+ ({SECONDS})s \(loader\) \+ "
+    rf"{SECONDS}m?s \(kernel\) \+ (?:{SECONDS}m?s \(initrd\) \+ )?"
+    rf"{SECONDS}m?s \(userspace\) = {SECONDS}s\."
+)
+
+
+class Trial(NamedTuple):
+    slot: str
+    description: str
 
 
 class Observation(NamedTuple):
@@ -100,8 +119,7 @@ def receipt_id(slot, name, pattern):
     return data[:-1].decode("ascii")
 
 
-def selected_receipt(*, phases=False, retry=False):
-    path = RETRY_SLOT if retry else PHASES_SLOT if phases else SELECTED_SLOT
+def selected_receipt(path):
     try:
         slot = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except FileNotFoundError:
@@ -124,7 +142,7 @@ def journal(boot, *filters):
             "--output=json",
             (
                 "--output-fields=MESSAGE,_EXE,_SYSTEMD_UNIT,UNIT,JOB_RESULT,_PID,"
-                "_SYSTEMD_INVOCATION_ID,_BOOT_ID"
+                "_SYSTEMD_INVOCATION_ID,_BOOT_ID,MESSAGE_ID"
             ),
             *filters,
         ],
@@ -176,14 +194,22 @@ def from_driver(event):
     )
 
 
-def label(event):
+def label(event, *, counters=False):
     text = event.get("MESSAGE")
     if not isinstance(text, str):
         return None
     if from_driver(event):
         match = STATUS.fullmatch(text)
+        if not match and counters:
+            match = COUNTER_STATE.fullmatch(text)
         return match.group() if match else None
     exe = event.get("_EXE")
+    if text == GREETER_CANCEL and exe in (
+        "/opt/noctalia-fingerprint/noctalia-greeter",
+        "/usr/bin/noctalia-greeter",
+    ):
+        # This is a session event. It says nothing about the authentication method.
+        return "greeter-session-cancelled"
     if isinstance(exe, str) and PurePath(exe).name == "noctalia-greeter":
         return next((tag for phrase, tag in GREETER.items() if phrase in text), None)
     return None
@@ -239,7 +265,7 @@ def require_empty_phases_boot(*, journal_files=()):
     # When supplied, use the same closed set of system journals for both queries.
     files = tuple(f"--file={path}" for path in journal_files)
     try:
-        receipt = selected_receipt(phases=True)
+        receipt = selected_receipt(PHASES_SLOT)
         if receipt is None:
             raise ValueError("missing receipt")
         boot, invocation = receipt
@@ -400,16 +426,46 @@ def comparison(records, *, selected=False, phases=False):
     )
 
 
-def report(boot, *, invocation=None, phases=False, retry=False):
-    selected = invocation is not None
+def first_read_timing(startups, records, driver_boot):
+    """Use the reporting boot's own PID 1 timing, never the live system's clock."""
+    if len(startups) != 1 or not records or not same_instance_in_order(records):
+        return None
+    source, message = startups[0]
+    if not isinstance(source, str) or not re.fullmatch(r"[0-9a-f]{32}", source):
+        return None
+    if source != driver_boot or not isinstance(message, str):
+        return None
+    first = records[0]
+    if not first.tag.startswith((PRE + "v4 ", V3_PRE + "v4 ")) or any(
+        row.tag.startswith((PRE, V3_PRE)) for row in records[1:]
+    ):
+        return None
+    match = STARTUP.fullmatch(message)
+    if not match:
+        return None
+    firmware, loader = map(float, match.groups())
+    if not firmware or not loader:
+        return None
+    linux = first.stamp / 1_000_000
+    return (
+        f"Estimated time from firmware start to pre-reset record: {firmware + loader + linux:.2f}s "
+        f"(firmware {firmware:.3f}s + loader {loader:.3f}s + Linux {linux:.3f}s). "
+        "Physical button time unknown."
+    )
+
+
+def report(boot, *, invocation=None, trial=None):
+    selected = trial is not None
+    counters = selected and trial.slot == COUNTERS_SLOT
+    phases = selected and trial.slot != SELECTED_SLOT
     title = f"Boot {boot}"
     driver_filters = ()
     if selected:
         title = f"Selected boot {boot}, fprintd invocation {invocation}"
-        if retry:
-            title += " (retry after empty state)"
-        elif phases:
-            title += " (version-phases trial)"
+        if counters:
+            title = "Selected boot"
+        if phases:
+            title += f" ({trial.description})"
         driver_filters = (
             "_EXE=/usr/lib/fprintd",
             f"_SYSTEMD_INVOCATION_ID={invocation}",
@@ -422,19 +478,33 @@ def report(boot, *, invocation=None, phases=False, retry=False):
         exit_state = "unknown"
     print(f"{title}, previous systemd exit: {exit_state}")
     records = []
+    startups = []
+    driver_boot = None
+    state_formats = set()
     for event in journal(
         boot,
-        "--grep=mrgf-boot-v[123] |startup fingerprint |presented first frame",
+        "--grep=mrgf-boot-v[123] |startup fingerprint |presented first frame|"
+        "greetd reply to cancel_session: success|^Startup finished in ",
         "_SYSTEMD_UNIT=fprintd.service",
         *driver_filters,
         "+",
         "_COMM=noctalia-greete",
+        "+",
+        "_PID=1",
+        f"MESSAGE_ID={STARTUP_ID}",
     ):
         driver = from_driver(event)
         if selected and (
             event.get("_BOOT_ID") != boot
             or (driver and event.get("_SYSTEMD_INVOCATION_ID") != invocation)
         ):
+            continue
+        if (
+            event.get("_PID") == "1"
+            and event.get("_EXE") == "/usr/lib/systemd/systemd"
+            and event.get("MESSAGE_ID") == STARTUP_ID
+        ):
+            startups.append((event.get("_BOOT_ID"), event.get("MESSAGE")))
             continue
         try:
             stamp = int(event["__MONOTONIC_TIMESTAMP"])
@@ -444,7 +514,11 @@ def report(boot, *, invocation=None, phases=False, retry=False):
             raise
         if not 0 <= stamp <= 120_000_000:
             continue
-        tag = label(event)
+        # Old receipts and the 74 installation gate retain their original schema.
+        tag = label(event, counters=counters or not selected)
+        if counters and driver and tag and "=v4 " in tag and " procedure=" not in tag:
+            print("Expected a POV counters record. Result unknown.")
+            return
         if tag is None:
             text = event.get("MESSAGE")
             if not driver or not isinstance(text, str):
@@ -470,39 +544,50 @@ def report(boot, *, invocation=None, phases=False, retry=False):
         elif not selected or not driver or tag.startswith((V3, RESET, POST)):
             print(f"{stamp / 1_000_000:8.3f}s  {tag}")
         if tag.startswith("mrgf-boot-"):
+            if not records:
+                driver_boot = event.get("_BOOT_ID")
+            elif driver_boot != event.get("_BOOT_ID"):
+                print("Inconsistent driver boot identifiers. Result unknown.")
+                return
+            if "=v4 " in tag:
+                tag, separator, _ = tag.partition(" procedure=")
+                state_formats.add(bool(separator))
             pid = event.get("_PID")
             event_invocation = event.get("_SYSTEMD_INVOCATION_ID")
             records.append(Observation(stamp, pid, event_invocation, tag))
+    if len(state_formats) > 1:
+        print("Inconsistent MCU state formats. Result unknown.")
+        return
+    timing = first_read_timing(startups, records, driver_boot)
+    if timing:
+        print(timing)
     if selected or records:
         print(comparison(records, selected=selected, phases=phases))
     else:
         print("No early MCU status record visible. Result unknown.")
 
 
-def report_selected(*, phases=False, retry=False):
-    trial = "version-phases trial" if phases else "version trial"
-    if retry:
-        trial = "retry after empty state"
+def report_selected(trial):
+    name = trial.description
     try:
-        receipt = selected_receipt(phases=phases, retry=retry)
+        receipt = selected_receipt(trial.slot)
     except PermissionError:
         print(
-            f"Permission required to read the {trial} selection receipt. "
-            "Result unknown."
+            f"Permission required to read the {name} selection receipt. Result unknown."
         )
         return
     except (OSError, ValueError):
         print(
-            f"{trial.capitalize()} selection receipt incomplete or invalid. "
+            f"{name.capitalize()} selection receipt incomplete or invalid. "
             "No reading. Result unknown."
         )
         return
     if receipt is None:
-        print(f"No {trial} boot selected (trial not installed or slot unused).")
+        print(f"No {name} boot selected (trial not installed or slot unused).")
         return
     boot, invocation = receipt
     try:
-        report(boot, invocation=invocation, phases=phases or retry, retry=retry)
+        report(boot, invocation=invocation, trial=trial)
     except JOURNAL_ERRORS:
         print(
             "Selected trial journal incomplete or unreadable. Result unknown. "
@@ -514,31 +599,29 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--boot", type=int, help="0 for current boot, -1 for previous")
-    modes.add_argument(
-        "--selected",
-        action="store_true",
-        help="read the recorded one-time version trial",
-    )
-    modes.add_argument(
-        "--selected-phases",
-        action="store_true",
-        help="read the recorded one-time version-phases trial",
-    )
-    modes.add_argument(
-        "--selected-retry",
-        action="store_true",
-        help="read the single retry after an empty first reading",
-    )
+    for flag, slot, name in (
+        ("--selected", SELECTED_SLOT, "version trial"),
+        ("--selected-phases", PHASES_SLOT, "version-phases trial"),
+        ("--selected-retry", RETRY_SLOT, "retry after empty state"),
+        ("--selected-counters", COUNTERS_SLOT, "POV counters trial"),
+    ):
+        modes.add_argument(
+            flag,
+            dest="trial",
+            action="store_const",
+            const=Trial(slot, name),
+            help=f"read the recorded {name}",
+        )
     args = parser.parse_args(argv)
-    if args.selected or args.selected_phases or args.selected_retry:
-        report_selected(phases=args.selected_phases, retry=args.selected_retry)
+    if args.trial:
+        report_selected(args.trial)
         return
     boot = args.boot or 0
     if boot > 0:
         parser.error("Use zero or a negative boot offset.")
     try:
         report(boot)
-    except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+    except JOURNAL_ERRORS:
         raise SystemExit(
             "Boot report unavailable. Check journal access and boot history."
         ) from None
