@@ -25,6 +25,7 @@ POST = f"mrgf-boot-v1 state=v4 pov_valid=0 available=0 {FIELDS}"
 WAIT = "mrgf-boot-v1 stage=verify-wait"
 CONTACT = "mrgf-boot-v1 stage=contact"
 PRE3 = f"mrgf-boot-v3 pre=v4 pov_valid=1 available=3 {FIELDS}"
+EMPTY_PRE3 = f"mrgf-boot-v3 pre=v4 pov_valid=0 available=0 {FIELDS}"
 CHECK = "mrgf-boot-v3 check="
 VERSION = "mrgf-boot-v3 version="
 VERSION3 = VERSION + "ok"
@@ -241,6 +242,53 @@ class BootReport(unittest.TestCase):
                 self.assertIn("unknown", output)
                 self.assertNotIn("->", output)
 
+    def test_v3_reports_skipped_version_query_for_an_ineligible_pre_reading(self):
+        for valid, available in ((0, 0), (0, 3), (1, 0)):
+            before = (
+                f"mrgf-boot-v3 pre=v4 pov_valid={valid} available={available} {FIELDS}"
+            )
+            for tail in ((), (WAIT,), (WAIT, CONTACT)):
+                with self.subTest(before=before, tail=tail):
+                    output = render(*sequence(before, RESET, POST, *tail))
+                    self.assertIn("Pre-reset version query skipped.", output)
+                    self.assertIn(
+                        f"Pre-reset state  pov_valid={valid}  available={available}",
+                        output,
+                    )
+                    self.assertIn("Post-reset state  pov_valid=0  available=0", output)
+                    self.assertNotIn("Version query failed.", output)
+                    self.assertNotIn("->", output)
+        post = POST.replace("pov_valid=0 available=0", "pov_valid=1 available=2")
+        self.assertIn(
+            "Post-reset state  pov_valid=1  available=2",
+            render(*sequence(EMPTY_PRE3, RESET, post)),
+        )
+
+    def test_v3_does_not_infer_a_skip_from_incomplete_or_conflicting_evidence(self):
+        for messages in (
+            (EMPTY_PRE3, RESET),
+            (EMPTY_PRE3, POST, WAIT),
+            (RESET, EMPTY_PRE3, POST),
+            (EMPTY_PRE3, RESET, "mrgf-boot-v1 state=invalid"),
+            (EMPTY_PRE3, RESET, POST, RESET),
+            (EMPTY_PRE3, RESET, POST, CONTACT),
+            (EMPTY_PRE3, VERSION3, RESET, POST),
+            (EMPTY_PRE3, CHECK + "ack-flags", RESET, POST),
+            (EMPTY_PRE3, RESET, AFTER3, POST),
+            (PRE3, RESET, POST),
+            (EMPTY_PRE3, RESET, POST, PRE3),
+            (EMPTY_PRE3, PRE, RESET, POST),
+            (EMPTY_PRE3, "mrgf-boot-v3 unknown=PRIVATE", RESET, POST),
+            (EMPTY_PRE3, RESET, "mrgf-boot-v1 stage=PRIVATE", POST),
+            (EMPTY_PRE3, RESET, POST, "mrgf-boot-v2 future=PRIVATE", WAIT),
+        ):
+            with self.subTest(messages=messages):
+                output = render(*sequence(*messages))
+                self.assertIn("comparison unknown", output)
+                self.assertNotIn("Pre-reset version query skipped.", output)
+                self.assertNotIn("Post-reset state  pov_valid=", output)
+                self.assertNotIn("PRIVATE", output)
+
     def test_v3_exact_failure_vocabularies(self):
         phases = [PRE3, VERSION3, AFTER3, RESET, POST]
         state_errors = (
@@ -313,7 +361,11 @@ class BootReport(unittest.TestCase):
                 self.assertNotIn("PRIVATE", output)
 
     def test_v3_requires_ordered_timestamps_and_a_single_known_instance(self):
-        for phases in ((PRE3, VERSION3, AFTER3, RESET, POST), (*FAILED_EXCHANGE, WAIT)):
+        for phases in (
+            (PRE3, VERSION3, AFTER3, RESET, POST),
+            (*FAILED_EXCHANGE, WAIT),
+            (EMPTY_PRE3, RESET, POST, WAIT),
+        ):
             for index in range(len(phases)):
                 changes = [
                     {"_PID": "122"},
@@ -331,6 +383,7 @@ class BootReport(unittest.TestCase):
                         output = render(*rows)
                         self.assertIn("unknown", output)
                         self.assertNotIn("Version query failed.", output)
+                        self.assertNotIn("Pre-reset version query skipped.", output)
                         self.assertNotIn("Post-reset state  pov_valid=", output)
                         self.assertNotIn("->", output)
 
@@ -739,6 +792,26 @@ class SelectedReport(ReceiptReport):
 
 
 class PhasesReport(ReceiptReport):
+    def test_skipped_version_query_requires_the_selected_boot_and_invocation(self):
+        self.write_receipt(self.phases_slot)
+        rows = selected_rows(EMPTY_PRE3, RESET, POST, WAIT)
+        self.assertIn(
+            "Pre-reset version query skipped.", self.selected(*rows, phases=True)
+        )
+        for field, value in (
+            ("_BOOT_ID", "a" * 32),
+            ("_SYSTEMD_INVOCATION_ID", "b" * 32),
+            ("_SYSTEMD_UNIT", "other.service"),
+            ("_EXE", "/other/fprintd"),
+        ):
+            for index in range(3):
+                with self.subTest(field=field, index=index):
+                    mixed = rows.copy()
+                    mixed[index] = dict(mixed[index], **{field: value})
+                    output = self.selected(*mixed, phases=True)
+                    self.assertNotIn("Pre-reset version query skipped.", output)
+                    self.assertNotIn("Post-reset state  pov_valid=", output)
+
     def test_separate_receipts_select_their_own_boot_and_invocation(self):
         self.assertEqual(
             script["SELECTED_SLOT"], "/var/lib/mrgf-fp-version-trial/slot/used"

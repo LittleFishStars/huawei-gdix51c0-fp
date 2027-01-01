@@ -203,6 +203,32 @@ def same_instance_in_order(records):
     )
 
 
+def ineligible_version_pre(tag):
+    if tag.startswith(V3_PRE):
+        state = FIELDS.fullmatch(tag.removeprefix(V3_PRE))
+        if state and (state[1] == "0" or state[2] == "0"):
+            return state
+    return None
+
+
+def confirmed_post_reset(records):
+    if len(records) < 2:
+        return None
+    reset, post, *tail = records
+    if reset.tag != RESET or not post.tag.startswith(POST):
+        return None
+    if tuple(row.tag for row in tail) not in (
+        (),
+        (VERIFY_WAIT,),
+        (VERIFY_WAIT, CONTACT),
+    ):
+        return None
+    state = FIELDS.fullmatch(post.tag.removeprefix(POST))
+    if state:
+        return f"Post-reset state  pov_valid={state[1]}  available={state[2]}"
+    return None
+
+
 def version_comparison(records, *, phases=False):
     unknown = "Pre-reset version exchange comparison unknown."
     if phases and any(row.tag == VERSION + "invalid" for row in records):
@@ -210,16 +236,22 @@ def version_comparison(records, *, phases=False):
             "Legacy v3 version=invalid recorded. Attribution to the selected "
             f"version-phases trial is unsupported.\n{unknown}"
         )
-    if len(records) < 4 or not same_instance_in_order(records):
+    if len(records) < 3 or not same_instance_in_order(records):
+        return unknown
+    gated = ineligible_version_pre(records[0].tag)
+    if gated:
+        post_text = confirmed_post_reset(records[1:])
+        if not post_text:
+            return unknown
+        return (
+            "Pre-reset version query skipped. It requires pov_valid=1 and at least one available frame.\n"
+            f"Pre-reset state  pov_valid={gated[1]}  available={gated[2]}\n{post_text}"
+        )
+    if len(records) < 4:
         return unknown
     pre, version, *following = records
     before = FIELDS.fullmatch(pre.tag.removeprefix(V3_PRE))
-    if (
-        not pre.tag.startswith(V3_PRE)
-        or not before
-        or before[1] != "1"
-        or int(before[2]) == 0
-    ):
+    if not pre.tag.startswith(V3_PRE) or not before:
         return unknown
     detail = None
     if version.tag.startswith(CHECK):
@@ -229,17 +261,23 @@ def version_comparison(records, *, phases=False):
         detail = checks.get(name)
         if detail is None:
             return unknown
-    if version.tag == VERSION + "ok":
-        after, reset, *remaining = following
-        later = FIELDS.fullmatch(after.tag.removeprefix(AFTER_VERSION))
-        if not after.tag.startswith(AFTER_VERSION) or not later:
+    if INVALID_VERSION.fullmatch(version.tag):
+        post_text = confirmed_post_reset(following)
+        if not post_text:
             return unknown
-    elif INVALID_VERSION.fullmatch(version.tag):
-        reset, *remaining = following
-        later = None
-    else:
+        failure = "Version query failed."
+        detail = detail or PHASE_FAILURES.get(version.tag.removeprefix(VERSION))
+        if detail:
+            failure += f" {detail}"
+        return (
+            f"{failure} No after-version recheck was recorded before the first reset.\n"
+            f"{post_text}\n{unknown}"
+        )
+    if version.tag != VERSION + "ok":
         return unknown
-    if reset.tag != RESET:
+    after, reset, *remaining = following
+    later = FIELDS.fullmatch(after.tag.removeprefix(AFTER_VERSION))
+    if not after.tag.startswith(AFTER_VERSION) or not later or reset.tag != RESET:
         return unknown
     post = None
     if remaining and remaining[0].tag.startswith(POST):
@@ -252,18 +290,6 @@ def version_comparison(records, *, phases=False):
         if post
         else "Post-reset state unknown."
     )
-    if later is None:
-        tail = tuple(row.tag for row in remaining)
-        if not post or tail not in ((), (VERIFY_WAIT,), (VERIFY_WAIT, CONTACT)):
-            return unknown
-        failure = "Version query failed."
-        detail = detail or PHASE_FAILURES.get(version.tag.removeprefix(VERSION))
-        if detail:
-            failure += f" {detail}"
-        return (
-            f"{failure} No after-version recheck was recorded before the first reset.\n"
-            f"{post_text}\n{unknown}"
-        )
     return (
         "Before/after version exchange (both before first reset)  "
         f"pov_valid={before[1]}->{later[1]}  available={before[2]}->{later[2]}\n"
@@ -353,11 +379,14 @@ def report(boot, *, invocation=None, phases=False):
                 (prefix for prefix in PROBE_PHASES if text.startswith(prefix)), None
             )
             if phase is None:
-                # Even an unfamiliar marker breaks adjacency between a check and its result.
+                # Preserve interruptions in a field check or a gated pre/reset sequence.
                 if not (
                     records
-                    and records[-1].tag.startswith(CHECK)
                     and text.startswith(BOOT_MARKERS)
+                    and (
+                        records[-1].tag.startswith(CHECK)
+                        or ineligible_version_pre(records[0].tag)
+                    )
                 ):
                     continue
                 phase = "mrgf-boot-"
