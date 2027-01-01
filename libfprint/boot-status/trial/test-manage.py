@@ -542,6 +542,96 @@ class RetryManagement(unittest.TestCase):
         fn(trial.RETRY, self.files)
         return self.output.getvalue()
 
+    def snapshot(self):
+        fs = self.fs
+        snapshots = fs.root / "snapshots"
+        root = snapshots / "12/snapshot"
+        machine = fs.root / "machine-id"
+        machine.write_text("a" * 32 + "\n")
+        self.enterContext(patch.multiple(trial, SNAPSHOTS=snapshots, MACHINE=machine))
+        (root / "etc").mkdir(parents=True)
+        (root / "etc/machine-id").write_bytes(machine.read_bytes())
+        self.archived = root / "var/lib" / trial.PHASES.name / "slot/used"
+        self.archived.mkdir(parents=True, mode=0o700)
+        for p in fs.phase_used.iterdir():
+            copy = self.archived / p.name
+            copy.write_bytes(p.read_bytes())
+            copy.chmod(0o600)
+        self.logs = root / "var/log/journal" / ("a" * 32)
+        self.logs.mkdir(parents=True)
+        for name in ("system.journal", "system@abc-123.journal", "user-1000.journal"):
+            (self.logs / name).touch(mode=0o640)
+        self.readonly = "ro=true\n"
+
+        def system(program, *args):
+            if program == "/usr/bin/btrfs":
+                self.assertEqual(
+                    args, ("property", "get", "-t", "subvol", str(root), "ro")
+                )
+                return self.readonly
+            return self.systemctl(program, *args)
+
+        self.run.side_effect = system
+        return root
+
+    def test_snapshot_source_uses_only_system_files_and_is_not_needed_at_boot(self):
+        root = self.snapshot()
+        trial.install(trial.RETRY, self.files, snapshot="12")
+        self.evidence.assert_called_once_with(
+            [self.logs / "system.journal", self.logs / "system@abc-123.journal"]
+        )
+        self.assertIn("已就绪", self.output.getvalue())
+        root.rename(root.with_name("retired"))
+        self.assertIn("已就绪", self.action(trial.status))
+        self.fs.boot.write_text(selector.BOOT + "\n")
+        self.assertEqual(
+            self.fs.select(), b"mrgf-fp-retry-empty environment published\n"
+        )
+        self.assertIn("已撤销", self.action(trial.disable))
+
+    def test_snapshot_requires_trusted_machine_receipt_and_files_before_writes(self):
+        root = self.snapshot()
+
+        def rejected(number="12"):
+            with self.assertRaises((ValueError, FileNotFoundError)):
+                trial.install(trial.RETRY, self.files, snapshot=number)
+            self.assertFalse(self.fs.state.exists())
+            self.assertFalse(self.fs.base.exists())
+            self.assertFalse(trial.RETRY.drop.exists())
+
+        for value in ("0", "-2", "../12", "/", "12/..", "012", "13"):
+            rejected(value)
+        self.readonly = "ro=false\n"
+        rejected()
+        self.readonly = "ro=true\n"
+        for p in (
+            root / "etc/machine-id",
+            self.archived / "boot",
+            self.archived / "invocation",
+        ):
+            original = p.read_bytes()
+            p.write_bytes(b"b" + original[1:])
+            rejected()
+            p.write_bytes(original)
+        for path in (
+            root,
+            root / "var/log",
+            self.logs / "system.journal",
+            self.logs / "system@abc-123.journal",
+        ):
+            saved = path.with_name(path.name + ".bak")
+            path.rename(saved)
+            if path.name == "system.journal":
+                rejected()
+            path.symlink_to(saved)
+            rejected()
+            path.unlink()
+            saved.rename(path)
+        self.evidence.assert_not_called()
+        self.evidence.side_effect = ValueError("no matching history")
+        rejected()
+        self.evidence.assert_called_once()
+
     def test_no_publication_before_verified_empty_source(self):
         fs = self.fs
         self.evidence.side_effect = ValueError("missing history")
@@ -686,6 +776,13 @@ class Bundles(unittest.TestCase):
             self.assertNotIn(trial.LIB, files)
             self.assertEqual(files["library.env"], (HERE / "phases.env").read_bytes())
             self.assertIn(b"/select.sh --retry-empty", files[profile.drop.name])
+            with (
+                patch.object(sys, "argv", [str(out), "install", "--snapshot", "12"]),
+                patch.object(os, "geteuid", return_value=0),
+                patch.object(trial, "install") as install,
+            ):
+                trial.main()
+                install.assert_called_once_with(trial.RETRY, files, snapshot="12")
             with zipfile.ZipFile(out, "a") as z:
                 z.writestr(trial.LIB, b"unexpected")
             with self.assertRaisesRegex(ValueError, "清单"):

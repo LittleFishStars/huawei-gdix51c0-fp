@@ -855,6 +855,27 @@ class RetryReport(ReceiptReport):
             with self.subTest(messages=messages), self.assertRaises(ValueError):
                 self.verify(selected_rows(*messages))
 
+    def test_snapshot_queries_share_files_and_never_fall_back_to_live_history(self):
+        self.write_receipt(self.phases_slot)
+        files = [
+            self.slot.parent / name for name in ("system.journal", "system@abc.journal")
+        ]
+        rows = selected_rows(EMPTY_PRE3, RESET, POST)
+        gate = script["require_empty_phases_boot"]
+        self.run.side_effect = [journal_result([self.poweroff]), journal_result(rows)]
+        self.assertEqual(gate(journal_files=files), (BOOT_ID, INVOCATION))
+        self.assertEqual(self.run.call_count, 2)
+        for call in self.run.call_args_list:
+            self.assertEqual(
+                [a for a in call.args[0] if a.startswith("--file=")],
+                [f"--file={p}" for p in files],
+            )
+        self.run.reset_mock()
+        self.run.side_effect = [journal_result([self.poweroff]), journal_result(code=1)]
+        with self.assertRaises(ValueError):
+            gate(journal_files=files)
+        self.assertEqual(self.run.call_count, 2)
+
     def test_foreign_or_incomplete_driver_evidence_and_conflicting_exits(self):
         self.write_receipt(self.phases_slot)
         rows = selected_rows(EMPTY_PRE3, RESET, POST, WAIT)

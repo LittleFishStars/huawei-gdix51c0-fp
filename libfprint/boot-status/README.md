@@ -39,6 +39,29 @@ mkdir -p -m 700 -- "$dest"
 (umask 077 && /usr/bin/python3 -I -S -B libfprint/boot-status/trial/trial.py pack-after-empty "$dest/mrgf-retry-empty.pyz")
 ```
 
+### 旧日志已轮转时核对只读快照
+
+若当前系统日志已缺少原冷启动，可用本机 Snapper 的只读 Btrfs 根快照。选取**原细分诊断结束后、旧日志清理前**的快照。快照必须同时包含当时的系统日志和 74 回执。只在尚未安装 73 时使用下面的准备流程。两种安装方式共用同一个复测名额。
+
+已有支持 `--snapshot` 的包时跳过制包步骤。自行制包时，从本分支仓库根目录执行一次，保留早期的包。
+
+```bash
+dest="$HOME/.local/share/mrgf-fp-trials"
+mkdir -p -m 700 -- "$dest"
+(umask 077 && /usr/bin/python3 -I -S -B libfprint/boot-status/trial/trial.py pack-after-empty "$dest/mrgf-retry-empty-snapshot.pyz")
+```
+
+在本机终端查看只读标志和时间，按提示输入对应的正整数编号。
+
+```bash
+snapper -c root list --columns number,date,read-only,cleanup
+read -r -p '只读根快照编号 ' snapshot
+pkg="$HOME/.local/share/mrgf-fp-trials/mrgf-retry-empty-snapshot.pyz"
+sudo -- /usr/bin/python3 -I -S -B "$pkg" install --snapshot "$snapshot"
+```
+
+安装器核对只读属性、本机标识和两份回执，只从所选快照的系统日志验证关机和驱动记录。缺少证据时请保留当前启动。**看到“已就绪”后**，按上面的关机步骤测试并读取 `--selected-retry`。查看状态或撤销时，使用同一份安装包的 `status` 或 `disable`。这两项操作和后续启动都不再读取快照。整个流程无需回滚或复制系统日志。[归档回放验证](report.md#归档回放验证)
+
 ## 构建和检查
 
 在 Arch Linux x86_64 上按 [PKGBUILD](../PKGBUILD) 准备构建和测试依赖，另需 Git、curl、GNU patch、GCC 及其 ASan 和 UBSan 运行库。用普通用户从仓库根目录运行，输出目录须尚未创建。

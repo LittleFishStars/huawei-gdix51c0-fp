@@ -234,8 +234,10 @@ def confirmed_post_reset(records):
     return None
 
 
-def require_empty_phases_boot():
+def require_empty_phases_boot(*, journal_files=()):
     """Require the selected 74 invocation, with two confirmed 0/0 observations."""
+    # When supplied, use the same closed set of system journals for both queries.
+    files = tuple(f"--file={path}" for path in journal_files)
     try:
         receipt = selected_receipt(phases=True)
         if receipt is None:
@@ -244,6 +246,7 @@ def require_empty_phases_boot():
         exits = list(
             journal(
                 f"{boot}-1",
+                *files,
                 "_PID=1",
                 "JOB_RESULT=done",
                 "UNIT=poweroff.target",
@@ -261,6 +264,7 @@ def require_empty_phases_boot():
         records = []
         for event in journal(
             boot,
+            *files,
             # Include unknown versions so an unexpected step cannot disappear.
             "--grep=^mrgf-boot-",
             "_SYSTEMD_UNIT=fprintd.service",

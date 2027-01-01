@@ -18,6 +18,8 @@ from pathlib import Path
 NORMAL = Path("/opt/huawei-mrgf-fprint")
 MODEL = Path("/sys/class/dmi/id/product_name")
 BOOT = Path("/proc/sys/kernel/random/boot_id")
+SNAPSHOTS = Path("/.snapshots")
+MACHINE = Path("/etc/machine-id")
 UNIT = "fprintd.service"
 LIB = "libfprint-2.so.2"
 UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
@@ -326,14 +328,63 @@ def outcome(profile):
     )
 
 
-def verified_empty_boot():
+def snapshot_journals(number, source):
+    """Use a single local, read-only Snapper root without mounting or restoring it."""
+    if not re.fullmatch(r"[1-9][0-9]{0,9}", number):
+        raise ValueError("请指定正整数根快照编号")
+    root = SNAPSHOTS / number / "snapshot"
+    for directory in (SNAPSHOTS, root.parent, root):
+        trusted_directory(directory)
+    if (
+        run(
+            "/usr/bin/btrfs", "property", "get", "-t", "subvol", str(root), "ro"
+        ).strip()
+        != "ro=true"
+    ):
+        raise ValueError("所选根快照未确认只读")
+    machine = MACHINE.read_bytes()
+    trusted_directory(root / "etc")
+    if not re.fullmatch(rb"[0-9a-f]{32}\n", machine) or not same_file(
+        root / "etc/machine-id", machine, stat.S_IMODE(MACHINE.stat().st_mode)
+    ):
+        raise ValueError("根快照缺少本机标识")
+    used = root / "var/lib" / PHASES.name / "slot/used"
+    journal = root / "var/log/journal" / machine[:-1].decode("ascii")
+    for directory in (
+        root / "var",
+        root / "var/lib",
+        used.parent.parent,
+        used.parent,
+        used,
+        root / "var/log",
+        journal.parent,
+        journal,
+    ):
+        trusted_directory(directory)
+    for field in ("boot", "invocation"):
+        if not same_file(used / field, source[f"source-{field}"], 0o600):
+            raise ValueError("根快照缺少细分实验回执")
+    files = [journal / "system.journal", *sorted(journal.glob("system@*.journal"))]
+    for path in files:
+        meta = path.lstat()
+        if not (
+            stat.S_ISREG(meta.st_mode)
+            and meta.st_uid == os.geteuid()
+            and not meta.st_mode & 0o022
+            and re.fullmatch(r"system(?:@[0-9a-f-]+)?\.journal", path.name)
+        ):
+            raise ValueError("根快照内的系统日志类型、名称或权限有误")
+    return files
+
+
+def verified_empty_boot(journal_files=()):
     # The isolated zipapp contains the same report module as the installed copy.
     from report import require_empty_phases_boot
 
-    return require_empty_phases_boot()
+    return require_empty_phases_boot(journal_files=journal_files)
 
 
-def retry_source(files, *, check_history):
+def retry_source(files, *, check_history, snapshot=None):
     """Read the 74 receipt under its shared lock. Never write to that profile."""
     used = PHASES.state / "slot/used"
     if os.path.lexists(PHASES.state / "disabled"):
@@ -388,7 +439,8 @@ def retry_source(files, *, check_history):
         raise ValueError("细分实验的服务配置与原件不符")
     check_resolution([PHASES.base, NORMAL])
     if check_history:
-        boot, invocation = verified_empty_boot()
+        journals = snapshot_journals(snapshot, source) if snapshot is not None else ()
+        boot, invocation = verified_empty_boot(journals)
         if (
             boot.encode("ascii") + b"\n" != source["source-boot"].replace(b"-", b"")
             or invocation.encode("ascii") + b"\n" != source["source-invocation"]
@@ -403,7 +455,9 @@ def check_saved_source(source):
             raise ValueError("复测所依据的原回执记录缺失")
 
 
-def install(profile, files):
+def install(profile, files, *, snapshot=None):
+    if snapshot is not None and profile is not RETRY:
+        raise ValueError("只有零帧复测包可按编号核对历史快照")
     if MODEL.read_text().strip() != "MRGF-XX":
         raise ValueError("此安装包适用于 MRGF-XX")
     boot = BOOT.read_text().strip()
@@ -427,7 +481,7 @@ def install(profile, files):
             if not os.path.lexists(PHASES.state):
                 raise ValueError("缺少细分实验的状态目录，请先核对原实验")
             locks.enter_context(state_lock(PHASES.state, shared=True))
-            source = retry_source(files, check_history=True)
+            source = retry_source(files, check_history=True, snapshot=snapshot)
             if same_file(drop, files[drop.name], 0o644):
                 # A previous install may have stopped just before daemon-reload.
                 # Only recover our own complete deployment, then check the full unit.
@@ -453,6 +507,8 @@ def install(profile, files):
             deadline = int(time.time()) + 7 * 86400
             put_once(state / "armed", f"{boot}\n{deadline}\n".encode("ascii"), 0o600)
         if profile is RETRY:
+            if snapshot is not None:
+                print(f"已核对本机只读根快照 {snapshot} 中的回执和系统日志。")
             print("已核对细分实验回执，首次硬复位前后均为 0/0，原始记录已保留。")
         print(outcome(profile))
 
@@ -509,7 +565,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
     if zipfile.is_zipfile(sys.argv[0]):
-        actions.add_parser("install", help="安装并启用一次冷启动对照")
+        installer = actions.add_parser("install", help="安装并启用一次冷启动对照")
+        installer.add_argument(
+            "--snapshot",
+            metavar="N",
+            help="仅零帧复测可用，从本机编号 N 的只读 Snapper 根快照核对已轮转的系统日志",
+        )
         actions.add_parser("status", help="查看启用、过期或占用状态")
         actions.add_parser("disable", help="撤销对照并保留实验记录")
     else:
@@ -535,6 +596,9 @@ def main():
     if os.geteuid() != 0:
         raise ValueError("请在本机终端通过 sudo 运行此操作")
     profile, files = payload(sys.argv[0])
+    if args.action == "install" and args.snapshot is not None:
+        install(profile, files, snapshot=args.snapshot)
+        return
     {"install": install, "disable": disable, "status": status}[args.action](
         profile, files
     )
