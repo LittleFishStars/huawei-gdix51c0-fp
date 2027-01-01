@@ -25,6 +25,8 @@ V3_PRE = V3 + "pre="
 VERSION = V3 + "version="
 AFTER_VERSION = V3 + "after-version="
 RESET = "mrgf-boot-v1 stage=before-reset"
+VERIFY_WAIT = "mrgf-boot-v1 stage=verify-wait"
+CONTACT = "mrgf-boot-v1 stage=contact"
 POST = "mrgf-boot-v1 state="
 NIBBLE = r"(?:[0-9]|1[0-5])"
 BYTE = r"(?:[0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])"
@@ -34,13 +36,15 @@ FIELDS = re.compile(
 )
 STATE = rf"(?:invalid|unsupported version={BYTE}|{FIELDS.pattern})"
 V3_STATE = rf"(?:skipped|operation|cancelled|io|busy|timeout|header|{STATE})"
+INVALID_VERSION = re.compile(rf"{VERSION}(?:invalid|ack-invalid|irq-low|reply-invalid)")
 PROBE_PHASES = (PRE, V3_PRE, VERSION, AFTER_VERSION, RESET, POST)
 STATUS = re.compile(
-    rf"mrgf-boot-v1 stage=(?:before-reset|verify-wait|contact)"
+    rf"{RESET}|{VERIFY_WAIT}|{CONTACT}"
     rf"|{POST}(?:interrupted|{STATE})"
     rf"|{PRE}(?:skipped|busy|io|timeout|header|{STATE})"
     rf"|{V3}(?:pre|after-version)={V3_STATE}"
-    rf"|{VERSION}(?:ok|busy|io|timeout|header|invalid|unsupported|cancelled)"
+    rf"|{VERSION}(?:ok|busy|io|timeout|header|unsupported|cancelled)"
+    rf"|{INVALID_VERSION.pattern}"
 )
 GREETER = {
     "presented first frame": "greeter-ready",
@@ -178,36 +182,55 @@ def version_comparison(records):
     unknown = "Pre-reset version exchange comparison unknown."
     if len(records) < 4 or not same_instance_in_order(records):
         return unknown
-    pre, version, after, reset = records[:4]
-    if not (
-        pre.tag.startswith(V3_PRE)
-        and version.tag == VERSION + "ok"
-        and after.tag.startswith(AFTER_VERSION)
-        and reset.tag == RESET
+    pre, version = records[:2]
+    before = FIELDS.fullmatch(pre.tag.removeprefix(V3_PRE))
+    if (
+        not pre.tag.startswith(V3_PRE)
+        or not before
+        or before[1] != "1"
+        or int(before[2]) == 0
     ):
         return unknown
-    remaining = records[4:]
+    if version.tag == VERSION + "ok":
+        after, reset = records[2:4]
+        later = FIELDS.fullmatch(after.tag.removeprefix(AFTER_VERSION))
+        if not after.tag.startswith(AFTER_VERSION) or not later:
+            return unknown
+        remaining = records[4:]
+    elif INVALID_VERSION.fullmatch(version.tag):
+        reset = records[2]
+        remaining = records[3:]
+        later = None
+    else:
+        return unknown
+    if reset.tag != RESET:
+        return unknown
     post = None
     if remaining and remaining[0].tag.startswith(POST):
         post = FIELDS.fullmatch(remaining[0].tag.removeprefix(POST))
         remaining = remaining[1:]
     if any(row.tag.startswith(PROBE_PHASES) for row in remaining):
         return unknown
-    before = FIELDS.fullmatch(pre.tag.removeprefix(V3_PRE))
-    later = FIELDS.fullmatch(after.tag.removeprefix(AFTER_VERSION))
-    if not before or before[1] != "1" or int(before[2]) == 0 or not later:
-        return unknown
-    comparison_text = (
+    post_text = (
+        f"Post-reset state  pov_valid={post[1]}  available={post[2]}"
+        if post
+        else "Post-reset state unknown."
+    )
+    if later is None:
+        tail = tuple(row.tag for row in remaining)
+        if not post or tail not in ((), (VERIFY_WAIT,), (VERIFY_WAIT, CONTACT)):
+            return unknown
+        return (
+            "Version query failed. No after-version recheck was recorded "
+            "before the first reset.\n"
+            f"{post_text}\n{unknown}"
+        )
+    return (
         "Before/after version exchange (both before first reset)  "
         f"pov_valid={before[1]}->{later[1]}  available={before[2]}->{later[2]}\n"
-        "This comparison covers only the stored MCU state across the version exchange."
+        "This comparison covers only the stored MCU state across the version exchange.\n"
+        f"{post_text}"
     )
-    if post:
-        return (
-            comparison_text
-            + f"\nPost-reset state  pov_valid={post[1]}  available={post[2]}"
-        )
-    return comparison_text + "\nPost-reset state unknown."
 
 
 def comparison(records, *, selected=False):

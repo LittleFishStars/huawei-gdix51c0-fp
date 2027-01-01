@@ -192,8 +192,14 @@ mrgf_query (const MrgfProbe *probe, guint8 packet[26])
   return failure ? failure : mrgf_read_packet (probe, packet, 26);
 }
 
-/* On this firmware A8 has a six-byte ACK and a 26-byte response in a single
- * IRQ assertion. Accept only the documented application-version format. */
+#ifdef MRGF_VERSION_PHASES
+#define MRGF_VERSION_INVALID(phase) phase
+#else
+#define MRGF_VERSION_INVALID(phase) "invalid"
+#endif
+
+/* The documented A8 exchange has a six-byte ACK and a 26-byte response.
+ * This probe requires IRQ to stay asserted between the two packets. */
 static const char *
 mrgf_query_version (const MrgfProbe *probe)
 {
@@ -221,17 +227,17 @@ mrgf_query_version (const MrgfProbe *probe)
     return failure;
   if (!goodix_wire_decode_command (ack, sizeof ack, FALSE, &cmd, &data, &len) ||
       cmd != 0xb0 || len != 2 || data[0] != request[0] || data[1] != 7)
-    return "invalid";
+    return MRGF_VERSION_INVALID ("ack-invalid");
 
   level = gpiod_line_request_get_value (probe->irq, probe->offset);
   if (level != GPIOD_LINE_VALUE_ACTIVE)
-    return level == GPIOD_LINE_VALUE_INACTIVE ? "invalid" : "io";
+    return level == GPIOD_LINE_VALUE_INACTIVE ? MRGF_VERSION_INVALID ("irq-low") : "io";
   failure = mrgf_read_packet (probe, version, sizeof version);
   if (failure)
     return failure;
   if (!goodix_wire_decode_command (version, sizeof version, FALSE, &cmd, &data, &len) ||
       cmd != request[0] || len != sizeof version - GOODIX_WIRE_COMMAND_OVERHEAD)
-    return "invalid";
+    return MRGF_VERSION_INVALID ("reply-invalid");
   if (len != sizeof family + 5 || memcmp (data, family, sizeof family - 1) ||
       data[len - 1] != '\0')
     return "unsupported";
@@ -240,6 +246,8 @@ mrgf_query_version (const MrgfProbe *probe)
       return "unsupported";
   return mrgf_wait_level (probe, GPIOD_LINE_VALUE_INACTIVE);
 }
+
+#undef MRGF_VERSION_INVALID
 
 static gboolean
 mrgf_observe_state (const MrgfProbe *probe, const char *label)

@@ -40,10 +40,10 @@ typedef enum {
   OK, UNKNOWN_MODEL, LATE, PRE_EMPTY, PRE_NO_FLAG, PRE_NO_COUNT, STATE_LOST,
   PRE_BAD_SUM, PRE_NEW_LAYOUT, POST_BAD_SUM, POST_NEW_LAYOUT, STILL_HIGH,
   VERSION_STILL_HIGH, POST_BUSY, DEADLINE_AT_POST,
-  BUSY_INITIAL, BUSY_AFTER_HEADER, SHORT_WRITE, NO_ACK, SHORT_ACK, IRQ_LOST,
+  BUSY_INITIAL, BUSY_AFTER_HEADER, SHORT_WRITE, NO_ACK, SHORT_ACK, IRQ_LOST, IRQ_READ_ERROR,
   ACK_OUTER_SIZE, ACK_OUTER_TYPE, ACK_BAD_SUM, ACK_WRONG_CMD, ACK_ECHO, ACK_FLAGS,
   VERSION_SIZE, VERSION_BAD_SUM, VERSION_CMD, VERSION_FAMILY, VERSION_DIGIT,
-  VERSION_NUL, DIFFERENT_VERSION, POST_SHORT_READ, DEADLINE_AT_ACK,
+  VERSION_NUL, DIFFERENT_VERSION, DOCUMENTED_VERSION, POST_SHORT_READ, DEADLINE_AT_ACK,
   CANCEL_INITIAL, CANCEL_AT_ACK, CANCEL_AFTER_VERSION, CANCEL_D5,
   CLEANUP_FIRST, CLEANUP_NO_GPIO, V1_CLEANUP, V2_CLEANUP,
   RESET_FAIL, RISE_FAIL, FALL_FAIL, D5_FAIL
@@ -66,6 +66,7 @@ typedef struct {
 static const Case cases[] = {
   { "retained", VERIFY, OK, 12, 8, HAS_DATA, "ok", HAS_DATA },
   { "lost", IDENTIFY, STATE_LOST, 12, 8, HAS_DATA, "ok", EMPTY },
+  { "protocol-md-14210", VERIFY, DOCUMENTED_VERSION, 12, 8, HAS_DATA, "ok", HAS_DATA },
   { "other-five-digits", VERIFY, DIFFERENT_VERSION, 12, 8, HAS_DATA, "ok", HAS_DATA },
   { "empty", VERIFY, PRE_EMPTY, 4, 2, EMPTY, NULL, NULL },
   { "no-valid-flag", VERIFY, PRE_NO_FLAG, 4, 2, "v4 pov_valid=0 available=2" COUNTERS, NULL, NULL },
@@ -79,16 +80,17 @@ static const Case cases[] = {
   { "version-irq-never-falls", VERIFY, VERSION_STILL_HIGH, 8, 6, HAS_DATA, "timeout", NULL },
   { "missing-ack", VERIFY, NO_ACK, 8, 2, HAS_DATA, "timeout", NULL },
   { "short-ack", VERIFY, SHORT_ACK, 8, 4, HAS_DATA, "io", NULL },
-  { "irq-falls-between-ack-and-version", VERIFY, IRQ_LOST, 8, 4, HAS_DATA, "invalid", NULL },
+  { "irq-falls-between-ack-and-version", VERIFY, IRQ_LOST, 8, 4, HAS_DATA, "irq-low", NULL },
+  { "irq-read-error-after-ack", VERIFY, IRQ_READ_ERROR, 8, 4, HAS_DATA, "io", NULL },
   { "ack-outer-size", VERIFY, ACK_OUTER_SIZE, 8, 3, HAS_DATA, "header", NULL },
   { "ack-outer-type", VERIFY, ACK_OUTER_TYPE, 8, 3, HAS_DATA, "header", NULL },
-  { "ack-checksum", VERIFY, ACK_BAD_SUM, 8, 4, HAS_DATA, "invalid", NULL },
-  { "ack-command", VERIFY, ACK_WRONG_CMD, 8, 4, HAS_DATA, "invalid", NULL },
-  { "ack-echo", VERIFY, ACK_ECHO, 8, 4, HAS_DATA, "invalid", NULL },
-  { "ack-status", VERIFY, ACK_FLAGS, 8, 4, HAS_DATA, "invalid", NULL },
+  { "ack-checksum", VERIFY, ACK_BAD_SUM, 8, 4, HAS_DATA, "ack-invalid", NULL },
+  { "ack-command", VERIFY, ACK_WRONG_CMD, 8, 4, HAS_DATA, "ack-invalid", NULL },
+  { "ack-echo", VERIFY, ACK_ECHO, 8, 4, HAS_DATA, "ack-invalid", NULL },
+  { "ack-status", VERIFY, ACK_FLAGS, 8, 4, HAS_DATA, "ack-invalid", NULL },
   { "version-outer-size", VERIFY, VERSION_SIZE, 8, 5, HAS_DATA, "header", NULL },
-  { "version-checksum", VERIFY, VERSION_BAD_SUM, 8, 6, HAS_DATA, "invalid", NULL },
-  { "version-command", VERIFY, VERSION_CMD, 8, 6, HAS_DATA, "invalid", NULL },
+  { "version-checksum", VERIFY, VERSION_BAD_SUM, 8, 6, HAS_DATA, "reply-invalid", NULL },
+  { "version-command", VERIFY, VERSION_CMD, 8, 6, HAS_DATA, "reply-invalid", NULL },
   { "version-family", VERIFY, VERSION_FAMILY, 8, 6, HAS_DATA, "unsupported", NULL },
   { "version-digit", VERIFY, VERSION_DIGIT, 8, 6, HAS_DATA, "unsupported", NULL },
   { "version-terminator", VERIFY, VERSION_NUL, 8, 6, HAS_DATA, "unsupported", NULL },
@@ -127,7 +129,7 @@ static struct {
   gint64 start, now, release_at;
   guint writes, reads, polls, model_reads;
   Packet pending;
-  gboolean read_header, partial_write, version_ok, in_cleanup;
+  gboolean read_header, partial_write, version_ok, in_cleanup, fail_d5;
   GString *normal;
   GPtrArray *messages;
 } sim;
@@ -204,6 +206,8 @@ __wrap_gpiod_line_request_get_value (struct gpiod_line_request *irq, unsigned in
   g_assert_cmpuint (offset, ==, sim.dev.irq_offset);
   g_assert_cmpuint (sim.normal->len, ==, 0);
   g_assert_cmpuint (++sim.polls, <, 400);
+  if (sim.pending == VERSION_PACKET && sim.fault == IRQ_READ_ERROR)
+    return GPIOD_LINE_VALUE_ERROR;
   return irq_high () ? GPIOD_LINE_VALUE_ACTIVE : GPIOD_LINE_VALUE_INACTIVE;
 }
 
@@ -244,12 +248,26 @@ __wrap_write (int fd, const void *buf, size_t len)
 }
 
 static void
-encode_body (Packet packet, guint8 *body, guint size)
+fill_body (Packet packet, guint8 *body, guint size)
 {
   guint8 data[22] = { [0] = 4, [1] = 1, [2] = 0x32, [16] = 4, [17] = 0x25 };
   guint8 cmd = 0xae;
   guint data_size = sizeof data;
   gboolean damage_checksum = FALSE;
+  if (sim.fault == DOCUMENTED_VERSION && (packet == ACK_PACKET || packet == VERSION_PACKET))
+    {
+      /* goodix51c0_spi-reversing, 6fbad93d, PROTOCOL.md lines 248-291.
+       * Use the published inner packets directly, including their checksums. */
+      static const guint8 ack[] = { 0xb0, 0x03, 0x00, 0xa8, 0x07, 0x48 };
+      static const guint8 version[] = {
+        0xa8, 0x17, 0x00, 0x47, 0x46, 0x5f, 0x48, 0x43, 0x34, 0x36, 0x30, 0x53, 0x45,
+        0x43, 0x5f, 0x41, 0x50, 0x50, 0x5f, 0x31, 0x34, 0x32, 0x31, 0x30, 0x00, 0x68,
+      };
+      g_assert_cmpuint (size, ==, packet == ACK_PACKET ? sizeof ack : sizeof version);
+      memcpy (body, packet == ACK_PACKET ? ack : version, size);
+      return;
+    }
+
   if (packet == ACK_PACKET)
     {
       cmd = sim.fault == ACK_WRONG_CMD ? 0xb2 : 0xb0;
@@ -327,13 +345,13 @@ __wrap_ioctl (int fd, unsigned long request, ...)
     }
   else
     {
-      encode_body (packet, rx, size);
+      fill_body (packet, rx, size);
       if ((packet == ACK_PACKET && sim.fault == SHORT_ACK) ||
           (packet == POST_STATE && sim.fault == POST_SHORT_READ))
         return (int) xfer->len - 1;
       sim.read_header = FALSE;
-      /* ACK and version share one assertion. Both complete AF and A8
-       * transactions may hold IRQ high briefly after their final byte. */
+      /* The simulated IRQ stays high across ACK and version unless a case
+       * overrides it. The public wire example does not record IRQ levels. */
       sim.pending = packet == ACK_PACKET ? VERSION_PACKET : NO_PACKET;
       sim.release_at = sim.now + 3500;
       if ((packet == PRE_STATE && sim.fault == STILL_HIGH) ||
@@ -403,7 +421,7 @@ fake_cmd_no_ack (FakeBus *bus, const guint8 *payload, gsize len, const char *lab
   normal_step ("d5");
   if (sim.fault == CANCEL_D5)
     g_cancellable_cancel (sim.dev.action_cancellable);
-  if (sim.fault == D5_FAIL)
+  if (sim.fail_d5)
     {
       g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_CLOSED, "test d5");
       return FALSE;
@@ -453,16 +471,20 @@ record_message (const char *domain, GLogLevelFlags level, const char *message, g
   /* Original transport errors must win when a cancellation is already pending. */
   if (!strcmp (message, "mrgf-boot-v1 stage=before-reset") &&
       (sim.fault == RESET_FAIL || sim.fault == RISE_FAIL ||
-       sim.fault == FALL_FAIL || sim.fault == D5_FAIL))
+       sim.fault == FALL_FAIL || sim.fail_d5))
     g_cancellable_cancel (sim.dev.action_cancellable);
 }
 
 static void
-expect_diagnostics (const Case *test)
+expect_diagnostics (const Case *test, gboolean phases)
 {
   const char *names[] = { "pre", "version", "after-version" };
   const char *values[] = { test->pre, test->version, test->after };
   guint count = 0;
+  if (!phases && (g_strcmp0 (test->version, "ack-invalid") == 0 ||
+                  g_strcmp0 (test->version, "irq-low") == 0 ||
+                  g_strcmp0 (test->version, "reply-invalid") == 0))
+    values[1] = "invalid";
   for (guint i = 0; i < G_N_ELEMENTS (names); i++)
     if (values[i])
       {
@@ -505,7 +527,7 @@ cleanup_before_verify (Fault fault)
 }
 
 static void
-run_case (const Case *test)
+run_case (const Case *test, gboolean phases, gboolean fail_d5)
 {
   static const char success_trace[] = "drain reset rise fall settle drain d5";
   const char *trace = success_trace;
@@ -521,6 +543,7 @@ run_case (const Case *test)
   sim.normal = g_string_new (NULL);
   sim.messages = g_ptr_array_new_with_free_func (g_free);
   sim.fault = test->fault;
+  sim.fail_d5 = fail_d5 || test->fault == D5_FAIL;
   if (test->fault == CANCEL_INITIAL)
     g_cancellable_cancel (cancellable);
   g_setenv ("MRGF_BOOT_STATUS", "1", TRUE);
@@ -533,7 +556,7 @@ run_case (const Case *test)
       test->fault == V1_CLEANUP || test->fault == V2_CLEANUP)
     cleanup_before_verify (test->fault);
   gboolean ok = RUN_BOOT_PROBE (&sim.dev, &error);
-  expect_diagnostics (test);
+  expect_diagnostics (test, phases);
   if (test->fault == RESET_FAIL)
     {
       trace = "drain reset";
@@ -544,7 +567,7 @@ run_case (const Case *test)
       trace = test->fault == RISE_FAIL ? "drain reset rise" : "drain reset rise fall";
       g_assert_error (error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT);
     }
-  else if (test->fault == D5_FAIL)
+  else if (sim.fail_d5)
     g_assert_error (error, G_IO_ERROR, G_IO_ERROR_CLOSED);
   else if (test->fault == CANCEL_INITIAL || test->fault == CANCEL_AT_ACK ||
            test->fault == CANCEL_AFTER_VERSION || test->fault == CANCEL_D5)
@@ -564,6 +587,7 @@ run_case (const Case *test)
   g_string_truncate (sim.normal, 0);
   sim.dev.action = VERIFY;
   sim.fault = OK;
+  sim.fail_d5 = FALSE;
   sim.start = sim.now;
   guint model_reads = sim.model_reads, polls = sim.polls;
   g_assert_true (RUN_BOOT_PROBE (&sim.dev, &error));
@@ -583,18 +607,22 @@ run_case (const Case *test)
 int
 main (int argc, char **argv)
 {
-  g_assert_cmpint (argc, ==, 2);
-  if (strcmp (argv[1], "--list") == 0)
+  if (argc == 2 && strcmp (argv[1], "--list") == 0)
     {
       for (guint i = 0; i < G_N_ELEMENTS (cases); i++)
         g_print ("%s\n", cases[i].name);
       return 0;
     }
+  g_assert_true (argc == 3 || argc == 4);
+  gboolean phases = strcmp (argv[1], "version-phases") == 0;
+  g_assert_true (phases || strcmp (argv[1], "default") == 0);
+  if (argc == 4)
+    g_assert_cmpstr (argv[3], ==, "--fail-d5");
   for (guint i = 0; i < G_N_ELEMENTS (cases); i++)
-    if (strcmp (cases[i].name, argv[1]) == 0)
+    if (strcmp (cases[i].name, argv[2]) == 0)
       {
-        run_case (&cases[i]);
+        run_case (&cases[i], phases, argc == 4);
         return 0;
       }
-  g_error ("Unknown test case %s", argv[1]);
+  g_error ("Unknown test case %s", argv[2]);
 }

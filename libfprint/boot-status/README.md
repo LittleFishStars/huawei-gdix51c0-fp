@@ -1,8 +1,8 @@
 # 观察 MateBook X Pro MRGF-XX 冷启动时的指纹读头状态
 
-这台机器在一次完整关机后的启动中，首次硬复位前报告 `pov_valid=1 available=3 captures=1`，327 毫秒后报告 `0/0/0`。用户随后再次触摸读头，完成了正常登录。[实测时序和原厂开机帧处理流程](report.md)
+**两次独立冷启动都在首次硬复位前读到 `pov_valid=1 available=3`，复位后常规初始化均读到 `0/0`。** v2 那次随后用第二次触摸完成了正常登录。v3 这次从首次状态读数到 `version=invalid` 相隔 38.601 毫秒。版本查询失败后，驱动跳过了复位前的第二次状态查询。[v3 实测时序](report.md#v3-冷启动实测)
 
-**新实验要回答的是，在硬复位之前完成一次固件版本查询后，读头是否仍报告开机采集可用。** 版本查询是正常初始化中的只读通信。实验默认关闭，接收的只有状态、版本确认和版本应答。真实指纹仍由现有驱动在手指接触后采集和比对。新实验目前仅经过离线验证。
+实验要判断读头在一次**成功的版本查询之后、硬复位之前**是否仍报告开机采集可用。此次实机记录没有给出这个观察点。实验默认关闭，只接收状态、版本确认和版本应答。指纹图像仍由现有驱动在实时触摸后采集和比对。
 
 ## 构建和检查
 
@@ -15,7 +15,13 @@ bash libfprint/boot-status/build.sh "$work/build"
 
 [构建脚本](build.sh) 校验两份固定版本的源码，应用项目补丁和[观察补丁](observe.patch)，在 `$work/build` 下生成 `libfprint-2.so.2`。脚本不安装库或访问读头。离线重建可将 `FP_ARCHIVES` 设为存放上次构建的 `exact.tar.gz` 和 `source.tar.gz` 的目录绝对路径。
 
-构建会运行[状态解析测试](test-boot-status.c)、[复位前查询测试](test-before-reset.c)、[执行真实启动探测函数的模拟总线测试](test-version-probe.py)、[模拟日志测试](test-report.py)、[单次选择测试](trial/test-select.py)、[安装和撤销测试](trial/test-manage.py)及 Meson 的 `unit-tests`、`data` 套件。测试使用合成报文、模拟时钟和临时目录。日志测试只需 Python 3.10 及以上版本，可以单独运行。
+需要区分 `version=invalid` 的三个来源时，可在同一个 shell 生成单独的诊断库。它使用相同的读写顺序、预算和校验条件。一次性安装包只接受默认 v3 库的固定摘要。
+
+```bash
+bash libfprint/boot-status/build.sh --version-phases "$work/version-phases"
+```
+
+构建会运行[状态解析测试](test-boot-status.c)、[复位前查询测试](test-before-reset.c)、[执行真实启动探测函数的模拟总线测试](test-version-probe.py)、[模拟日志测试](test-report.py)、[单次选择测试](trial/test-select.py)、[安装和撤销测试](trial/test-manage.py)及 Meson 的 `unit-tests`、`data` 套件。模拟总线除合成报文外，还使用公开记录中的版本确认和回复样例。日志测试只需 Python 3.10 及以上版本，可以单独运行。[公开报文样例](https://github.com/lexakimov/goodix51c0_spi-reversing/blob/6fbad93d56bce76a84acd630e49eec4cabe11f50/PROTOCOL.md#L248-L291)
 
 ```bash
 python3 -I -S -B libfprint/boot-status/test-report.py
@@ -73,7 +79,8 @@ sudo /usr/bin/python3 -I -S -B "$HOME/.local/share/mrgf-fp-trials/mrgf-v3.pyz" d
 | --- | --- |
 | `pre` 有效且可用数大于零，`version=ok`，`after-version` 仍有效且有可用帧 | 状态跨过了一次完整的正常通信。下一处需要验证的是标准会话就绪之后，读头是否仍报告有效并能递交带开机标记的帧。 |
 | `pre` 有效且有可用帧，`version=ok`，`after-version` 已无可用帧或有效位清零 | 状态在硬复位之前已经发生变化。这个区间包含前一次查询、版本往返、再次查询和时间流逝，具体原因仍待区分。 |
-| 无初始候选，或版本往返、复查失败 | 该次启动没有完整的前后对照。失败读数按未知处理。 |
+| `pre` 有效且有可用帧，`version=invalid`，接着出现 `before-reset`、`state=v4` | 版本查询失败，缺少复位前的第二次读数。报告可单列常规初始化时的 `state`。本次 v3 实机记录属于这一行。 |
+| 其余情况，包括初始状态没有可用帧、版本查询超时或复查失败 | 此次没有完整的复位前对照，报告保留未知结论。 |
 
 这些读数只涉及 MCU 声明的状态。若以后要区分本次按键采集与上次残留，可在独立安排的实验中对照裸指按键和无皮肤接触的按键。未登记的手指也可能产生有效采集，需留给身份比对时作阴性对照。最终验收需要有依据地将合格帧关联到本次启动，并由现有匹配器用已登记与未登记的手指分别得到匹配与未匹配。
 
@@ -116,8 +123,10 @@ python3 -I -S -B libfprint/boot-status/report.py --boot -1
 
 `pov_valid` 是开机采集有效标志，`available` 是可用帧计数。`pov_count` 是独立的 POV 计数字段，在可用帧为零时也可能为正。`captures` 和 `cleared` 分别是开机采集和清除计数，`wake_fp` 和 `wake_ec` 是唤醒来源标志。这些字段仅用于比较启动行为。
 
-`skipped` 表示前置条件未满足，`busy` 表示请求尚未发完时 IRQ 已经拉高，`io` 表示输入输出失败或短传输，`timeout` 表示软件预算耗尽，`header` 表示外头不符。`invalid` 表示内层报文检查失败，`unsupported` 表示版本或芯片不适用，`interrupted` 表示首次状态返回前又发生了复位。以上情况均按未知处理。
+`skipped` 表示前置条件未满足，`busy` 表示请求尚未发完时 IRQ 已经拉高，`io` 表示输入输出失败或短传输，`timeout` 表示软件预算耗尽，`header` 表示报文外层头部不符。状态查询的 `invalid` 表示内层报文检查失败。版本查询的 `invalid` 还包括确认包后读到 IRQ 已低。`unsupported` 表示版本或芯片不适用，`interrupted` 表示首次状态返回前又发生了复位。
 
-报告只比较同一启动、相同进程且服务调用标识一致的唯一一组有序记录。先看 `pre`，再看 `before-reset`，最后看 `state`。缺失、重复和乱序都会使对照结果未知。`pov_valid=1->0` 表示有效位在这段时间消失，中间还有状态查询、硬复位、等待和版本交互。`0->0` 只说明两个观察点都没有看到有效位。任何读数组合都不证明身份或样本新鲜度。
+可选构建的 `version=ack-invalid` 表示确认包的内层解析或字段检查失败，`version=irq-low` 表示确认包通过后采样到 IRQ 已低，`version=reply-invalid` 表示版本回复的内层解析或命令、长度检查失败。原安装包仍使用统称 `invalid`。仓库中的新版报告可以直接判读原有日志。
+
+报告只比较同一启动、同一进程和同一服务调用中的一组有序记录。v2 对照依次检查 `pre`、`before-reset`、`state`。v3 的复位前对照还要求出现 `version=ok` 和位于复位标记前的 `after-version`。必要记录缺失、重复或乱序时，比较结果为未知。v2 的 `pov_valid=1->0` 表示有效位在两个观察点之间消失，期间还经过状态查询、硬复位、等待和版本交互。`0->0` 只说明两个观察点的有效位都为零。身份及样本来源仍需另外验证。
 
 实现依据见[固定版本的驱动](https://github.com/snikulin/libfprint-goodix-spi/tree/ddd4843bc4978c5d77f6d1ae49cce4ddad718de4)、[同款读头的状态布局](https://github.com/lexakimov/goodix51c0_spi-reversing/blob/6fbad93d56bce76a84acd630e49eec4cabe11f50/PROTOCOL.md#L333-L377)和[公开解析器](https://github.com/lexakimov/goodix51c0_spi-reversing/blob/6fbad93d56bce76a84acd630e49eec4cabe11f50/parse_mcu_state.py)。

@@ -6,7 +6,16 @@ umask 077
 ulimit -c 0
 export LC_ALL=C.UTF-8 GIT_TERMINAL_PROMPT=0
 here=$(dirname "$(realpath -e -- "$0")")
-[[ $EUID != 0 && $# == 1 && ! -e $1 && ! -L $1 ]]
+version_phases=false
+if [[ ${1-} == --version-phases ]]; then
+    version_phases=true
+    shift
+fi
+if (( $# != 1 )); then
+    printf 'Usage: %s [--version-phases] <fresh-dir>\n' "$0" >&2
+    exit 2
+fi
+[[ $EUID != 0 && ! -e $1 && ! -L $1 ]]
 mkdir -m700 -- "$1"
 cd -- "$1"
 lib=80a4b5ec612892c5c056c48dddaa561452cf37ec
@@ -61,6 +70,9 @@ python3 -I -S -B "$here/test-report.py"
 python3 -I -S -B "$here/trial/test-select.py"
 python3 -I -S -B "$here/trial/test-manage.py"
 export CFLAGS="-march=x86-64 -mtune=generic -O2 -pipe -fno-plt -fexceptions -Wp,-D_FORTIFY_SOURCE=3 -Wformat -Werror=format-security -fstack-protector-strong -fstack-clash-protection -fcf-protection -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer -ffile-prefix-map=$PWD=/usr/src/fp-status -flto=auto"
+if [[ $version_phases == true ]]; then
+    CFLAGS+=' -DMRGF_VERSION_PHASES'
+fi
 export CXXFLAGS="$CFLAGS -Wp,-D_GLIBCXX_ASSERTIONS"
 export LDFLAGS='-Wl,-O1 -Wl,--sort-common -Wl,--as-needed -Wl,-z,relro -Wl,-z,now -Wl,-z,pack-relative-relocs -flto=auto'
 meson setup build src --buildtype=release --prefix=/usr -Ddoc=false -Dintrospection=false \

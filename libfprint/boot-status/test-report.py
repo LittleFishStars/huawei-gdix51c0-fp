@@ -23,9 +23,16 @@ PRE = f"mrgf-boot-v2 pre=v4 pov_valid=1 available=2 {FIELDS}"
 RESET = "mrgf-boot-v1 stage=before-reset"
 POST = f"mrgf-boot-v1 state=v4 pov_valid=0 available=0 {FIELDS}"
 WAIT = "mrgf-boot-v1 stage=verify-wait"
+CONTACT = "mrgf-boot-v1 stage=contact"
 PRE3 = f"mrgf-boot-v3 pre=v4 pov_valid=1 available=3 {FIELDS}"
 VERSION3 = "mrgf-boot-v3 version=ok"
 AFTER3 = f"mrgf-boot-v3 after-version=v4 pov_valid=1 available=2 {FIELDS}"
+FAILED_EXCHANGE = (
+    PRE3.replace("captures=0", "captures=2"),
+    "mrgf-boot-v3 version=invalid",
+    RESET,
+    POST,
+)
 
 
 def row(text, stamp, **extras):
@@ -150,6 +157,8 @@ class BootReport(unittest.TestCase):
                 self.assertIn("Post-reset state  pov_valid=0  available=0", output)
                 self.assertNotIn("Before/after reset", output)
                 self.assertNotIn("unknown", output)
+        rows = sequence(PRE3, VERSION3, AFTER3, RESET, POST, CONTACT, WAIT, WAIT)
+        self.assertIn("pov_valid=1->1  available=3->2", render(*rows))
 
     def test_v3_unknown_post_leaves_pre_reset_comparison_intact(self):
         for tail in (
@@ -166,6 +175,58 @@ class BootReport(unittest.TestCase):
                 self.assertIn("Post-reset state unknown", output)
                 self.assertNotIn("PRIVATE", output)
                 self.assertNotIn("Post-reset state  pov_valid=", output)
+
+    def test_v3_failed_query_reports_only_the_matched_post_reset_reading(self):
+        pre, invalid, reset, post = FAILED_EXCHANGE
+        for reason, tail in (
+            ("invalid", (WAIT,)),
+            ("ack-invalid", ()),
+            ("irq-low", (WAIT, CONTACT)),
+            ("reply-invalid", ()),
+        ):
+            with self.subTest(reason=reason, tail=tail):
+                version = invalid.replace("=invalid", f"={reason}")
+                output = render(*sequence(pre, version, reset, post, *tail))
+                self.assertIn(version, output)
+                self.assertIn("Version query failed.", output)
+                self.assertIn(
+                    "No after-version recheck was recorded before the first reset.",
+                    output,
+                )
+                self.assertIn("Post-reset state  pov_valid=0  available=0", output)
+                self.assertIn("Pre-reset version exchange comparison unknown.", output)
+                self.assertNotIn("Before/after", output)
+                self.assertNotIn("->", output)
+
+    def test_v3_ambiguous_failed_query_stays_unknown(self):
+        pre, invalid, reset, post = FAILED_EXCHANGE
+        cases = [
+            (reset, *FAILED_EXCHANGE),
+            (pre, invalid, AFTER3, reset, post),
+            (pre, invalid, reset, WAIT, post),
+            (pre, reset, invalid, post),
+            (*FAILED_EXCHANGE, VERSION3),
+            (*FAILED_EXCHANGE, "mrgf-boot-v3 after-version=PRIVATE"),
+            (*FAILED_EXCHANGE, CONTACT),
+            (*FAILED_EXCHANGE, WAIT, WAIT),
+            (*FAILED_EXCHANGE, CONTACT, WAIT),
+            (*FAILED_EXCHANGE, WAIT, CONTACT, CONTACT),
+            (pre.replace("available=3", "available=0"), invalid, reset, post),
+            (pre, invalid, reset, "mrgf-boot-v1 state=interrupted"),
+            (pre, invalid.replace("=invalid", "=busy"), reset, post),
+            (pre, invalid.replace("=invalid", "=irq-low PRIVATE"), reset, post),
+        ]
+        for index, phase in enumerate(FAILED_EXCHANGE):
+            head, tail = FAILED_EXCHANGE[:index], FAILED_EXCHANGE[index + 1 :]
+            cases.extend([(*head, *tail), (*head, phase, phase, *tail)])
+        for messages in cases:
+            with self.subTest(messages=messages):
+                output = render(*sequence(*messages))
+                self.assertIn("Pre-reset version exchange comparison unknown.", output)
+                self.assertNotIn("Version query failed.", output)
+                self.assertNotIn("Post-reset state  pov_valid=", output)
+                self.assertNotIn("->", output)
+                self.assertNotIn("PRIVATE", output)
 
     def test_v3_requires_valid_and_available_first_reading(self):
         for before in (
@@ -197,6 +258,9 @@ class BootReport(unittest.TestCase):
             "timeout",
             "header",
             "invalid",
+            "ack-invalid",
+            "irq-low",
+            "reply-invalid",
             "unsupported",
             "cancelled",
         )
@@ -247,26 +311,26 @@ class BootReport(unittest.TestCase):
                 self.assertNotIn("PRIVATE", output)
 
     def test_v3_requires_ordered_timestamps_and_a_single_known_instance(self):
-        phases = (PRE3, VERSION3, AFTER3, RESET, POST)
-        for index in range(len(phases)):
-            for change in (
-                {"_PID": "122"},
-                {"_PID": "0"},
-                {"_PID": None},
-                {"_SYSTEMD_INVOCATION_ID": "second"},
-                {"_SYSTEMD_INVOCATION_ID": ""},
-            ):
-                with self.subTest(index=index, change=change):
-                    rows = sequence(*phases)
-                    rows[index].update(change)
-                    output = render(*rows)
-                    self.assertIn("unknown", output)
-                    self.assertNotIn("->", output)
-        for index in range(1, len(phases)):
-            with self.subTest(regresses_at=index):
-                rows = sequence(*phases)
-                rows[index]["__MONOTONIC_TIMESTAMP"] = "0"
-                self.assertNotIn("->", render(*rows))
+        for phases in ((PRE3, VERSION3, AFTER3, RESET, POST), (*FAILED_EXCHANGE, WAIT)):
+            for index in range(len(phases)):
+                changes = [
+                    {"_PID": "122"},
+                    {"_PID": "0"},
+                    {"_PID": None},
+                    {"_SYSTEMD_INVOCATION_ID": "second"},
+                    {"_SYSTEMD_INVOCATION_ID": ""},
+                ]
+                if index:
+                    changes.append({"__MONOTONIC_TIMESTAMP": "0"})
+                for change in changes:
+                    with self.subTest(phases=phases, index=index, change=change):
+                        rows = sequence(*phases)
+                        rows[index].update(change)
+                        output = render(*rows)
+                        self.assertIn("unknown", output)
+                        self.assertNotIn("Version query failed.", output)
+                        self.assertNotIn("Post-reset state  pov_valid=", output)
+                        self.assertNotIn("->", output)
 
     def test_v3_whitelist_trust_and_window(self):
         for text in (
@@ -469,6 +533,28 @@ class SelectedReport(unittest.TestCase):
         self.assertIn("pov_valid=1->1  available=3->2", output)
         self.assertIn("Post-reset state unknown", output)
         self.assertNotIn(POST, output)
+
+    def test_selected_failed_query_requires_its_own_post(self):
+        self.write_receipt()
+        rows = selected_rows(*FAILED_EXCHANGE, WAIT, CONTACT)
+        rows[3]["MESSAGE"] = POST.replace(
+            "pov_valid=0 available=0", "pov_valid=1 available=2"
+        )
+        other_posts = (
+            dict(rows[3], _BOOT_ID="a" * 32),
+            dict(rows[3], _SYSTEMD_INVOCATION_ID="b" * 32),
+        )
+        missing = self.selected(*rows[:3], *other_posts, *rows[4:])
+        self.assertIn("comparison unknown", missing)
+        self.assertNotIn("Version query failed.", missing)
+        self.assertNotIn("Post-reset state  pov_valid=", missing)
+        output = self.selected(*rows[:3], *other_posts, *rows[3:])
+        self.assertIn("Version query failed.", output)
+        self.assertIn("Post-reset state  pov_valid=1  available=2", output)
+        self.assertIn("comparison unknown", output)
+        self.assertNotIn("->", output)
+        self.assertNotIn(WAIT, output)
+        self.assertNotIn(CONTACT, output)
 
     def test_selected_requires_v3_even_with_complete_v2(self):
         self.write_receipt()

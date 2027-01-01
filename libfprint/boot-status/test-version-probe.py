@@ -72,6 +72,33 @@ def pkg_config(option, *packages):
     )
 
 
+def run_cases(binary, mode):
+    cases = subprocess.check_output([binary, "--list"], text=True).splitlines()
+    if (
+        not cases
+        or any(not case.strip() for case in cases)
+        or len(cases) != len(set(cases))
+    ):
+        raise ValueError(
+            "The boot_probe test list must be nonempty and have distinct case names"
+        )
+
+    # For each diagnostic exit, also fail the normal driver's final command.
+    fallback_cases = (
+        "ack-checksum",
+        "irq-falls-between-ack-and-version",
+        "version-checksum",
+    )
+    runs = [(case,) for case in cases]
+    runs.extend((case, "--fail-d5") for case in fallback_cases)
+    for case in runs:
+        subprocess.run([binary, mode, *case], check=True, cwd=binary.parent, timeout=10)
+    print(
+        f"Patched boot_probe ({mode}) passed {len(cases)} offline cases and "
+        f"{len(fallback_cases)} fallback-error cases, each including a second activation."
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -98,47 +125,33 @@ def main():
     ) as scratch:
         directory = Path(scratch)
         (directory / "real-boot-probe.inc").write_text(extracted_probe(driver))
-        binary = directory / "test-version-probe"
-        subprocess.run(
-            [
-                "cc",
-                "-std=gnu11",
-                "-O1",
-                "-g",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                "-fno-omit-frame-pointer",
-                "-fsanitize=address,undefined",
-                "-fno-sanitize-recover=all",
-                "-I",
-                driver,
-                "-I",
-                directory,
-                *pkg_config("--cflags", "gio-2.0", "libgpiod"),
-                source,
-                wire,
-                *(f"-Wl,--wrap={name}" for name in wrappers),
-                *pkg_config("--libs", "gio-2.0"),
-                "-o",
-                binary,
-            ],
-            check=True,
-        )
-        cases = subprocess.check_output([binary, "--list"], text=True).splitlines()
-        if (
-            not cases
-            or any(not case.strip() for case in cases)
-            or len(cases) != len(set(cases))
+        compiler_args = [
+            "-std=gnu11",
+            "-O1",
+            "-g",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fno-omit-frame-pointer",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "-I",
+            driver,
+            "-I",
+            directory,
+            *pkg_config("--cflags", "gio-2.0", "libgpiod"),
+            source,
+            wire,
+            *(f"-Wl,--wrap={name}" for name in wrappers),
+            *pkg_config("--libs", "gio-2.0"),
+        ]
+        for mode, defines in (
+            ("default", ()),
+            ("version-phases", ("-DMRGF_VERSION_PHASES",)),
         ):
-            raise ValueError(
-                "The boot_probe test list must be nonempty and have distinct case names"
-            )
-        for case in cases:
-            subprocess.run([binary, case], check=True, cwd=directory, timeout=10)
-        print(
-            f"Patched boot_probe passed {len(cases)} offline cases, each including a second activation."
-        )
+            binary = directory / f"test-{mode}"
+            subprocess.run(["cc", *defines, *compiler_args, "-o", binary], check=True)
+            run_cases(binary, mode)
 
 
 if __name__ == "__main__":
