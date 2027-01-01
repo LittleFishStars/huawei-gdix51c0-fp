@@ -89,7 +89,8 @@ eligible() {
 }
 eligible || exit 0
 
-# Read only the active local system journal and its most recent rotation.
+# A single boot can span several local system journals. Include every retained
+# rotation for the phases trial so journalctl can locate the preceding boot.
 IFS= read -r machine < /etc/machine-id || exit 0
 [[ $machine =~ ^[0-9a-f]{32}$ ]] || exit 0
 journal=/var/log/journal/$machine
@@ -99,7 +100,9 @@ last=
 shopt -s nullglob
 for part in "$journal"/system@*.journal; do
     [[ -f $part && ! -L $part ]] || exit 0
-    if [[ -z $last || $part -nt $last ]]; then
+    if [[ $name == mrgf-fp-version-phases ]]; then
+        files+=(--file="$part")
+    elif [[ -z $last || $part -nt $last ]]; then
         last=$part
     fi
 done

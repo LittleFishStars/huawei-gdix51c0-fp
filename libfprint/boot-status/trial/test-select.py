@@ -190,18 +190,20 @@ class Selection(unittest.TestCase):
         self.assertEqual((self.used / "invocation").read_text(), INVOCATION + "\n")
         self.assertEqual(self.armed.read_text(), f"{INITIAL}\n{DEADLINE}\n")
 
-    def test_local_journal_bounds_and_pid1_filters(self):
+    def test_local_system_journals_and_pid1_filters(self):
         for name, stamp in (("system@a", 100), ("system@z", 90), ("user-1000", 110)):
             part = self.logs / (name + ".journal")
             part.touch()
             os.utime(part, (stamp, stamp))
         self.select()
         self.assertEqual(self.entry.readlink(), self.env)
+        files = [self.active, self.logs / "system@a.journal"]
+        if "--version-phases" in self.arguments:
+            files.append(self.logs / "system@z.journal")
         self.assertCountEqual(
             self.args.read_text().splitlines(),
             [
-                f"--file={self.active}",
-                f"--file={self.logs}/system@a.journal",
+                *(f"--file={path}" for path in files),
                 "--no-pager",
                 "--quiet",
                 f"--boot={BOOT.replace('-', '')}-1",
@@ -483,6 +485,26 @@ class Selection(unittest.TestCase):
 
 class PhaseSelection(Selection):
     arguments = ("--version-phases",)
+
+    def test_poweroff_and_conflict_in_older_rotations(self):
+        previous = self.logs / "system@previous.journal"
+        conflict = self.logs / "system@conflict.journal"
+        recent = self.logs / "system@recent.journal"
+        previous.write_text("poweroff.target\n")
+        conflict.write_text("reboot.target\n")
+        recent.touch()
+        for stamp, path in enumerate((previous, conflict, recent), start=100):
+            os.utime(path, (stamp, stamp))
+        (self.logs / "user-1000@previous.journal").write_text("reboot.target\n")
+        self.journal_reply(
+            'for arg; do case "$arg" in --file=*) cat -- "${arg#--file=}" ;; esac; done'
+        )
+        self.skipped()
+        conflict.write_text("")
+        os.utime(conflict, (101, 101))
+        self.select()
+        self.assertEqual(self.entry.readlink(), self.env)
+        self.assertEqual((self.used / "boot").read_text(), BOOT + "\n")
 
     @staticmethod
     def record(path, text):

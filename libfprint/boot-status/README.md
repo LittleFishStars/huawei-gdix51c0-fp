@@ -58,6 +58,8 @@ sudo /usr/bin/python3 -I -S -B /opt/mrgf-fp-version-phases/report.py --selected-
 
 同一个包的 `status` 查看就绪、过期或已占用状态，`disable` 撤下本次配置并保留回执。安装当次启动、普通重启和缺少关机记录时都会跳过。原 v3 名额待用、状态不完整、已有实验环境，或原 v3 在本次启动刚被选中时，细分诊断留待以后。两份回执因此分属不同启动。查看或撤销原 v3 时，请使用当时交付的原包。[细分服务配置](trial/74-mrgf-fp-version-phases.conf) · [选择条件](trial/select.sh)
 
+一次开机期间系统日志可能多次轮转。细分诊断会在本机保留的活动系统日志和所有 `system@*.journal` 归档中定位上一启动，要求 PID 1 恰有一条完成的 `poweroff.target` 记录。证据缺失、出现重启记录、记录重复或查询超时时，脚本会在占用名额之前退出。[日志轮转实测](report.md#日志轮转后的关机记录)
+
 ```bash
 sudo /usr/bin/python3 -I -S -B "$HOME/.local/share/mrgf-fp-trials/mrgf-v3-phases.pyz" status
 sudo /usr/bin/python3 -I -S -B "$HOME/.local/share/mrgf-fp-trials/mrgf-v3-phases.pyz" disable
