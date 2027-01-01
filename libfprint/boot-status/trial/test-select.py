@@ -49,6 +49,9 @@ class Selection(unittest.TestCase):
         self.v3_base = self.root / "v3-base"
         self.v3_run = self.root / "v3-run"
         self.v3_drop = self.root / "75-mrgf-fp-version.conf"
+        self.phase_state = self.root / "phase-state"
+        self.phase_run = self.root / "phase-run"
+        self.phase_base = self.root / "phase-base"
         self.bin = self.root / "bin"
         for path in (
             self.base,
@@ -85,8 +88,13 @@ class Selection(unittest.TestCase):
 
         self.env = self.base / "library.env"
         self.env.write_text("SYNTHETIC=1\n")
-        self.library = self.base / "libfprint-2.so.2"
+        retry = "--retry-empty" in self.arguments
+        if retry:
+            self.phase_base.mkdir()
+            self.phase_base.chmod(0o755)
+        self.library = (self.phase_base if retry else self.base) / "libfprint-2.so.2"
         self.library.write_bytes(b"synthetic library\n")
+        self.library.chmod(0o755)
         self.script = self.base / "select.sh"
         selector = (HERE / "select.sh").read_text()
         for src, dest in {
@@ -96,6 +104,9 @@ class Selection(unittest.TestCase):
             "/opt/mrgf-fp-version-trial": self.v3_base,
             "/var/lib/mrgf-fp-version-trial": self.v3_state,
             "/run/mrgf-fp-version-trial": self.v3_run,
+            "/opt/mrgf-fp-version-phases": self.phase_base,
+            "/var/lib/mrgf-fp-version-phases": self.phase_state,
+            "/run/mrgf-fp-version-phases": self.phase_run,
             "/etc/systemd/system/fprintd.service.d/75-mrgf-fp-version.conf": self.v3_drop,
             "/run/mrgf-fp-status/trial.env": self.old,
             "/proc/sys/kernel/random/boot_id": self.boot,
@@ -108,6 +119,12 @@ class Selection(unittest.TestCase):
         }.items():
             self.assertIn(src, selector)
             selector = selector.replace(src, shell(dest))
+        if retry:
+            digest = "fd2dc74eb3bcdcb3ca70bea52a134359dbe85d84a614e77dbafcc911e9131619"
+            self.assertEqual(selector.count(digest), 1)
+            selector = selector.replace(
+                digest, hashlib.sha256(self.library.read_bytes()).hexdigest()
+            )
         # Substitute the clock and utility search path only in this fixture copy.
         self.assertIn("$EPOCHSECONDS", selector)
         selector = selector.replace("$EPOCHSECONDS", f"$(< {shell(self.clock)})")
@@ -116,7 +133,7 @@ class Selection(unittest.TestCase):
             "PATH=/usr/bin ", f"PATH={shell(self.bin)}:/usr/bin "
         )
         self.assertNotRegex(
-            selector.replace("/dev/fd/$v3_lock", ""),
+            selector.replace("/dev/fd/$v3_lock", "").replace("/dev/fd/$phase_lock", ""),
             r"(?<![\w/])/(?:dev|etc|opt|proc|run|sys|var)/",
         )
         self.script.write_text(selector)
@@ -125,6 +142,7 @@ class Selection(unittest.TestCase):
             "".join(
                 f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n"
                 for path in (self.library, self.env, self.script)
+                if path.parent == self.base
             )
         )
 
@@ -159,6 +177,7 @@ class Selection(unittest.TestCase):
             timeout=5,
         )
         self.assertEqual(result.returncode, 124 if timeout else 0, result.stderr)
+        return result.stdout
 
     def skipped(self, invocation=INVOCATION):
         self.select(invocation)
@@ -198,7 +217,7 @@ class Selection(unittest.TestCase):
         self.select()
         self.assertEqual(self.entry.readlink(), self.env)
         files = [self.active, self.logs / "system@a.journal"]
-        if "--version-phases" in self.arguments:
+        if self.arguments:
             files.append(self.logs / "system@z.journal")
         self.assertCountEqual(
             self.args.read_text().splitlines(),
@@ -625,6 +644,100 @@ class PhaseSelection(Selection):
         self.journal_reply(f"touch {shell(entry)}\necho poweroff.target")
         self.skipped()
         self.assertTrue(entry.is_file())
+
+
+class RetrySelection(PhaseSelection):
+    arguments = ("--retry-empty",)
+
+    def setUp(self):
+        super().setUp()
+        self.armed.chmod(0o600)
+        self.phase_used = self.phase_state / "slot/used"
+        for path in (
+            self.phase_state,
+            self.phase_used.parent,
+            self.phase_used,
+            self.phase_run,
+        ):
+            path.mkdir(mode=0o700)
+        for field, value in (("boot", INITIAL), ("invocation", "e" * 32)):
+            self.record(self.phase_used / field, value)
+            self.record(self.state / f"source-{field}", value)
+
+    def test_phase_receipts_stay_intact_and_publish_once(self):
+        claimed = {p: p.read_bytes() for p in self.phase_used.iterdir()}
+        self.assertEqual(self.select(), b"mrgf-fp-retry-empty environment published\n")
+        self.assertEqual(self.entry.readlink(), self.env)
+        self.entry.unlink()
+        self.assertEqual(self.select(), b"")
+        self.assertFalse(self.entry.is_symlink())
+        self.assertEqual(
+            claimed, {p: p.read_bytes() for p in self.phase_used.iterdir()}
+        )
+
+    def test_source_files_must_match_parent_and_be_private(self):
+        for field, value in (("boot", NEXT), ("invocation", "d" * 32)):
+            for path in (self.state / f"source-{field}", self.phase_used / field):
+                with self.subTest(path=path):
+                    self.record(path, value)
+                    self.skipped()
+                    path.unlink()
+                    self.skipped()
+                    self.record(path, INITIAL if field == "boot" else "e" * 32)
+                    path.chmod(0o644)
+                    self.skipped()
+                    path.chmod(0o600)
+        self.record(self.state / "source-boot", BOOT)
+        self.record(self.phase_used / "boot", BOOT)
+        self.skipped()
+        self.assertFalse(self.args.exists())
+
+    def test_rejects_missing_or_replaced_parent_and_borrowed_library(self):
+        for path in (
+            self.phase_state,
+            self.phase_used.parent,
+            self.phase_used,
+            self.phase_used / "boot",
+            self.state / "source-invocation",
+            self.phase_base,
+            self.library,
+        ):
+            with self.subTest(path=path):
+                saved = path.with_name(path.name + ".bak")
+                path.rename(saved)
+                self.skipped()
+                path.symlink_to(saved)
+                self.skipped()
+                path.unlink()
+                saved.rename(path)
+        for path in (self.phase_base, self.library):
+            path.chmod(0o777)
+            self.skipped()
+            path.chmod(0o755)
+        self.select()
+        self.assertEqual(self.entry.readlink(), self.env)
+
+    def test_parent_locked_disabled_or_published(self):
+        fd = os.open(self.phase_state, os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.skipped()
+        finally:
+            os.close(fd)
+        for path in (self.phase_run / "trial.env", self.phase_state / "disabled"):
+            path.touch()
+            self.skipped()
+            path.unlink()
+        self.assertFalse(self.args.exists())
+        self.journal_reply(
+            f"touch {shell(self.phase_run / 'trial.env')}\necho poweroff.target"
+        )
+        self.skipped()
+
+    def test_parent_changed_after_reservation_prevents_publication(self):
+        executable(self.bin / "sync", f"touch {shell(self.phase_state / 'disabled')}")
+        self.assertEqual(self.select(), b"")
+        self.spent()
 
 
 if __name__ == "__main__":

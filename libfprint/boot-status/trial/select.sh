@@ -8,6 +8,7 @@ export PATH=/usr/bin LC_ALL=C
 case $#:${1-} in
     0:) name=mrgf-fp-version-trial ;;
     1:--version-phases) name=mrgf-fp-version-phases ;;
+    1:--retry-empty) name=mrgf-fp-retry-empty ;;
     *) exit 0 ;;
 esac
 base=/opt/$name
@@ -60,6 +61,37 @@ v3_clear() {
         read_record "$used/invocation" 33 '^[0-9a-f]{32}$'
 }
 
+phase_state=/var/lib/mrgf-fp-version-phases
+phase_run=/run/mrgf-fp-version-phases
+phase_base=/opt/mrgf-fp-version-phases
+phase_lock=
+
+# The 73 installer verified the empty sequence against this exact 74 receipt.
+source_unchanged() {
+    local used=$phase_state/slot/used REPLY
+    private_dir "$phase_state" && absent "$phase_state/disabled" &&
+        [[ ! -L $phase_run ]] && absent "$phase_run/trial.env" || return 1
+    if [[ -z $phase_lock ]]; then
+        exec {phase_lock}<"$phase_state" || return 1
+        flock --shared --nonblock "$phase_lock" || return 1
+    fi
+    [[ $phase_state -ef /dev/fd/$phase_lock ]] &&
+        private_dir "$phase_state/slot" && private_dir "$used" &&
+        read_record "$used/boot" 37 "$uuid" && [[ $REPLY != "$boot" ]] &&
+        read_record source-boot 37 "$uuid" && cmp -s -- "$used/boot" source-boot &&
+        read_record "$used/invocation" 33 '^[0-9a-f]{32}$' &&
+        read_record source-invocation 33 '^[0-9a-f]{32}$' &&
+        cmp -s -- "$used/invocation" source-invocation
+}
+
+borrowed_library_ok() {
+    local lib=$phase_base/libfprint-2.so.2
+    local digest=fd2dc74eb3bcdcb3ca70bea52a134359dbe85d84a614e77dbafcc911e9131619
+    [[ -d $phase_base && ! -L $phase_base && -O $phase_base &&
+       -f $lib && ! -L $lib && -O $lib && $(stat -c %a -- "$phase_base" "$lib") == $'755\n755' ]] &&
+        printf '%s  %s\n' "$digest" "$lib" | sha256sum --strict --status --check
+}
+
 available() {
     [[ ! -e disabled && ! -L disabled && -d $run && ! -L $run &&
        ! -e $run/trial.env && ! -L $run/trial.env && ! -e $old_env && ! -L $old_env ]]
@@ -76,16 +108,20 @@ IFS= read -r boot < /proc/sys/kernel/random/boot_id || exit 0
 [[ $initial =~ $uuid && $boot =~ $uuid && $boot != "$initial" && $deadline =~ ^[0-9]{10}$ ]] || exit 0
 IFS= read -r model < /sys/class/dmi/id/product_name || exit 0
 [[ $model == MRGF-XX ]] || exit 0
+if [[ $name == mrgf-fp-retry-empty ]]; then
+    private_dir slot && private_dir "$run" && [[ -O armed && $(stat -c %a -- armed) == 600 ]] || exit 0
+fi
 
 eligible() {
     local now=$EPOCHSECONDS uptime messages
     available || return 1
+    [[ $name != mrgf-fp-retry-empty ]] || source_unchanged || return 1
     (( 10#$deadline > now && 10#$deadline - now <= 7 * 86400 )) || return 1
     read -r uptime _ < /proc/uptime || return 1
     [[ $uptime =~ ^([0-9]|[1-8][0-9])\.[0-9]+$ ]] || return 1
     IFS= read -r messages < /sys/bus/spi/devices/spi-GDIX51C0:00/statistics/messages || return 1
     [[ $messages == 0 ]] || return 1
-    [[ $name != mrgf-fp-version-phases ]] || v3_clear
+    [[ $name == mrgf-fp-version-trial ]] || v3_clear
 }
 eligible || exit 0
 
@@ -100,7 +136,7 @@ last=
 shopt -s nullglob
 for part in "$journal"/system@*.journal; do
     [[ -f $part && ! -L $part ]] || exit 0
-    if [[ $name == mrgf-fp-version-phases ]]; then
+    if [[ $name != mrgf-fp-version-trial ]]; then
         files+=(--file="$part")
     elif [[ -z $last || $part -nt $last ]]; then
         last=$part
@@ -114,6 +150,7 @@ previous=$(/usr/bin/journalctl "${files[@]}" --no-pager --quiet --boot="${boot//
     UNIT=poweroff.target UNIT=reboot.target) || exit 0
 [[ $previous == poweroff.target ]] || exit 0
 (cd "$base" && sha256sum --strict --status -c checksums) || exit 0
+[[ $name != mrgf-fp-retry-empty ]] || borrowed_library_ok || exit 0
 eligible || exit 0
 
 # The reservation survives restart, including failure between mkdir and ln.
@@ -122,5 +159,9 @@ printf '%s\n' "$boot" > slot/used/boot || exit 0
 printf '%s\n' "${INVOCATION_ID,,}" > slot/used/invocation || exit 0
 # Persist these specific entries before exposing the environment for this boot.
 sync -- slot/used/boot slot/used/invocation slot/used slot || exit 0
+[[ $name != mrgf-fp-retry-empty ]] || borrowed_library_ok || exit 0
 eligible || exit 0
 ln -sT -- "$base/library.env" "$run/trial.env" || exit 0
+if [[ $name == mrgf-fp-retry-empty ]]; then
+    echo 'mrgf-fp-retry-empty environment published'
+fi

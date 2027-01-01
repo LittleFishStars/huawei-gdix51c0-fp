@@ -57,6 +57,8 @@ def show(*profiles, merged=False):
         writable.append(f"-{profile.state}/slot")
         envs.append(f"{profile.entry} (ignore_errors=yes)")
         flag = " --version-phases" if profile is trial.PHASES else ""
+        if profile is trial.RETRY:
+            flag = " --retry-empty"
         commands += [
             exec_value(f"/usr/bin/rm -f -- {profile.entry}"),
             exec_value(f"{TIMEOUT} {profile.base}/select.sh{flag}"),
@@ -452,7 +454,243 @@ class PhaseManagement(Management):
                     self.status()
 
 
+class RetryManagement(unittest.TestCase):
+    def setUp(self):
+        fs = self.fs = selector.RetrySelection()
+        self.addCleanup(fs.doCleanups)
+        fs.setUp()
+        drops = fs.root / "fprintd.service.d"
+        drops.mkdir()
+        retry, phases = trial.RETRY, trial.PHASES
+        self.files = {
+            "library.env": fs.env.read_bytes(),
+            "select.sh": fs.script.read_bytes(),
+            retry.drop.name: (HERE / retry.drop.name).read_bytes(),
+            "report.py": b"# isolated retry\n",
+        }
+        self.files["checksums"] = trial.manifest(retry, self.files)
+        self.enterContext(
+            patch.multiple(
+                retry,
+                base=fs.base,
+                state=fs.state,
+                drop=drops / retry.drop.name,
+                entry=fs.entry,
+            )
+        )
+        self.enterContext(
+            patch.multiple(
+                phases,
+                base=fs.phase_base,
+                state=fs.phase_state,
+                drop=drops / phases.drop.name,
+                entry=fs.phase_run / "trial.env",
+                digest=hashlib.sha256(fs.library.read_bytes()).hexdigest(),
+            )
+        )
+        for path in (
+            phases.drop,
+            phases.base / phases.drop.name,
+            phases.base / "library.env",
+        ):
+            data = (
+                self.files["library.env"]
+                if path.name == "library.env"
+                else (HERE / phases.drop.name).read_bytes()
+            )
+            path.write_bytes(data)
+            path.chmod(0o644)
+        fs.base.rename(fs.root / "payload")
+        fs.state.rename(fs.root / "uninstalled")
+        fs.boot.write_text(selector.INITIAL + "\n")
+        self.enterContext(
+            patch.multiple(
+                trial, MODEL=fs.model, BOOT=fs.boot, NORMAL=fs.root / "normal"
+            )
+        )
+        self.resolve = self.enterContext(patch.object(trial, "check_resolution"))
+        self.evidence = self.enterContext(
+            patch.object(
+                trial,
+                "verified_empty_boot",
+                return_value=(selector.INITIAL.replace("-", ""), "e" * 32),
+            )
+        )
+        self.clock = self.enterContext(
+            patch.object(trial.time, "time", return_value=selector.NOW)
+        )
+        self.output = self.enterContext(redirect_stdout(io.StringIO()))
+        self.view = show(phases, trial.V3)
+        self.run = self.enterContext(
+            patch.object(trial, "run", side_effect=self.systemctl)
+        )
+
+    def systemctl(self, program, action, *args):
+        self.assertEqual(program, "/usr/bin/systemctl")
+        if action == "daemon-reload":
+            profiles = [trial.PHASES, trial.V3]
+            if trial.RETRY.drop.exists():
+                profiles.insert(0, trial.RETRY)
+            self.view = show(*profiles)
+            return ""
+        self.assertEqual(action, "show")
+        return self.view
+
+    def action(self, fn):
+        self.output.seek(0)
+        self.output.truncate()
+        fn(trial.RETRY, self.files)
+        return self.output.getvalue()
+
+    def test_no_publication_before_verified_empty_source(self):
+        fs = self.fs
+        self.evidence.side_effect = ValueError("missing history")
+        with self.assertRaisesRegex(ValueError, "missing history"):
+            self.action(trial.install)
+        self.evidence.side_effect = None
+        self.evidence.return_value = (selector.INITIAL.replace("-", ""), "d" * 32)
+        with self.assertRaisesRegex(ValueError, "不一致"):
+            self.action(trial.install)
+        self.assertFalse(fs.state.exists())
+        self.assertFalse(fs.base.exists())
+        self.assertFalse(trial.RETRY.drop.exists())
+
+    def test_missing_or_changed_dependencies_are_preserved(self):
+        fs = self.fs
+        for path in (
+            fs.phase_used / "boot",
+            fs.phase_used / "invocation",
+            fs.library,
+            fs.phase_base / "library.env",
+            trial.PHASES.drop,
+        ):
+            with self.subTest(path=path):
+                original = path.read_bytes()
+                path.write_bytes(original + b"altered")
+                with self.assertRaises(ValueError):
+                    self.action(trial.install)
+                self.assertEqual(path.read_bytes(), original + b"altered")
+                path.write_bytes(original)
+        (fs.phase_state / "disabled").touch()
+        with self.assertRaises(ValueError):
+            self.action(trial.install)
+        self.evidence.assert_not_called()
+        self.assertFalse(fs.state.exists())
+
+    def test_install_preserves_parent_and_one_independent_slot(self):
+        fs = self.fs
+        original = {p: p.read_bytes() for p in fs.phase_used.iterdir()}
+        self.assertIn("已就绪", self.action(trial.install))
+        self.assertEqual(self.resolve.call_args.args[0], [fs.phase_base, trial.NORMAL])
+        self.assertFalse((fs.base / trial.LIB).exists())
+        saved = fs.armed.read_bytes()
+        for p, data in original.items():
+            dest = fs.state / f"source-{p.name}"
+            self.assertEqual(dest.read_bytes(), data)
+            self.assertEqual(stat.S_IMODE(dest.stat().st_mode), 0o600)
+        fs.select()
+        self.assertFalse(fs.used.exists())
+        self.clock.return_value += 30
+        fs.boot.write_text(selector.BOOT + "\n")
+        self.assertIn("已就绪", self.action(trial.install))
+        self.assertEqual(fs.armed.read_bytes(), saved)
+        self.assertEqual(fs.select(), b"mrgf-fp-retry-empty environment published\n")
+        self.assertEqual(fs.entry.readlink(), fs.env)
+        self.assertIn("--selected-retry", self.action(trial.status))
+        self.evidence.side_effect = AssertionError("used slot should never rearm")
+        self.assertIn("已占用", self.action(trial.install))
+        self.assertIn("已撤销", self.action(trial.disable))
+        self.assertIn("已撤销", self.action(trial.install))
+        self.assertFalse(fs.entry.is_symlink())
+        self.assertFalse(trial.RETRY.drop.exists())
+        self.assertTrue(trial.PHASES.drop.is_file())
+        self.assertEqual((fs.used / "boot").read_text(), selector.BOOT + "\n")
+        self.assertEqual(original, {p: p.read_bytes() for p in fs.phase_used.iterdir()})
+
+    def test_status_and_install_reject_record_drift(self):
+        self.action(trial.install)
+        marker = self.fs.state / "source-invocation"
+        marker.write_text("a" * 32 + "\n")
+        for fn in (trial.status, trial.install):
+            with self.assertRaises(ValueError):
+                self.action(fn)
+        self.assertEqual(marker.read_text(), "a" * 32 + "\n")
+
+    def test_ready_status_requires_the_same_private_slot_as_the_selector(self):
+        self.action(trial.install)
+        self.fs.slot.chmod(0o755)
+        with self.assertRaisesRegex(ValueError, "权限"):
+            self.action(trial.status)
+        self.fs.boot.write_text(selector.BOOT + "\n")
+        self.fs.skipped()
+        self.fs.slot.chmod(0o700)
+        self.evidence.side_effect = AssertionError("status does not need old journals")
+        self.assertIn("已就绪", self.action(trial.status))
+
+    def test_interrupted_reload_rechecks_complete_deployment_before_arming(self):
+        self.run.side_effect = [self.view, InterruptedError("daemon-reload")]
+        with self.assertRaises(InterruptedError):
+            self.action(trial.install)
+        inode = trial.RETRY.drop.stat().st_ino
+        self.assertFalse(self.fs.armed.exists())
+        self.view = self.view.replace("NeedDaemonReload=no", "NeedDaemonReload=yes")
+        self.run.side_effect = self.systemctl
+        self.assertIn("已就绪", self.action(trial.install))
+        self.assertEqual(inode, trial.RETRY.drop.stat().st_ino)
+        self.assertEqual(self.evidence.call_count, 2)
+
+    def test_stale_or_missing_parent_is_not_an_interrupted_install(self):
+        for stale in (
+            show(trial.V3),
+            self.view.replace("NeedDaemonReload=no", "NeedDaemonReload=yes"),
+        ):
+            self.view = stale
+            with self.assertRaises(ValueError):
+                self.action(trial.install)
+        self.assertFalse(self.fs.state.exists())
+        self.assertFalse(trial.RETRY.drop.exists())
+        trial.RETRY.drop.write_bytes(self.files[trial.RETRY.drop.name])
+        trial.RETRY.drop.chmod(0o644)
+        with self.assertRaises(ValueError):
+            self.action(trial.install)
+        self.assertFalse(self.fs.state.exists())
+
+    def test_merged_unit_keeps_old_managers_compatible(self):
+        self.action(trial.install)
+        for merged in (True, False):
+            self.view = show(trial.RETRY, trial.PHASES, trial.V3, merged=merged)
+            for profile in (trial.RETRY, trial.PHASES, trial.V3):
+                trial.check_loaded(profile)
+            self.assertIn("已就绪", self.action(trial.status))
+        for stale in (
+            show(trial.PHASES, trial.RETRY, trial.V3),
+            show(trial.RETRY, trial.V3),
+            self.view.replace(" --retry-empty", ""),
+            self.view + "\nEnvironmentFiles=/other (ignore_errors=yes)",
+        ):
+            self.view = stale
+            with self.assertRaises(ValueError):
+                self.action(trial.status)
+
+
 class Bundles(unittest.TestCase):
+    def test_retry_zip_contains_only_control_files(self):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            out = Path(tmp) / "retry.pyz"
+            with patch.object(
+                sys, "argv", [str(HERE / "trial.py"), "pack-after-empty", str(out)]
+            ):
+                trial.main()
+            profile, files = trial.payload(out)
+            self.assertIs(profile, trial.RETRY)
+            self.assertNotIn(trial.LIB, files)
+            self.assertEqual(files["library.env"], (HERE / "phases.env").read_bytes())
+            self.assertIn(b"/select.sh --retry-empty", files[profile.drop.name])
+            with zipfile.ZipFile(out, "a") as z:
+                z.writestr(trial.LIB, b"unexpected")
+            with self.assertRaisesRegex(ValueError, "清单"):
+                trial.payload(out)
+
     def test_cli_builds_and_dispatches_by_checked_package_identity(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

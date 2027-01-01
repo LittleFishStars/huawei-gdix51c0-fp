@@ -455,10 +455,14 @@ class ReceiptReport(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.slot = Path(tmp.name) / "state/slot/used"
         self.phases_slot = Path(tmp.name) / "phases/slot/used"
+        self.retry_slot = Path(tmp.name) / "retry/slot/used"
         self.boot = self.slot / "boot"
         self.invocation = self.slot / "invocation"
         receipt = patch.dict(
-            main.__globals__, SELECTED_SLOT=self.slot, PHASES_SLOT=self.phases_slot
+            main.__globals__,
+            SELECTED_SLOT=self.slot,
+            PHASES_SLOT=self.phases_slot,
+            RETRY_SLOT=self.retry_slot,
         )
         receipt.start()
         self.addCleanup(receipt.stop)
@@ -780,6 +784,8 @@ class SelectedReport(ReceiptReport):
             ("--selected", "--boot", "0"),
             ("--selected-phases", "--boot", "0"),
             ("--selected", "--selected-phases"),
+            ("--selected-retry", "--selected-phases"),
+            ("--selected-retry", "--boot", "0"),
         ):
             with (
                 self.subTest(args=args),
@@ -789,6 +795,119 @@ class SelectedReport(ReceiptReport):
                 self.cli(*args)
             self.assertEqual(error.exception.code, 2)
         self.run.assert_not_called()
+
+
+class RetryReport(ReceiptReport):
+    def setUp(self):
+        super().setUp()
+        self.poweroff = {
+            "_BOOT_ID": "a" * 32,
+            "_PID": "1",
+            "UNIT": "poweroff.target",
+            "JOB_RESULT": "done",
+        }
+
+    def verify(self, rows, exits=None):
+        self.run.side_effect = [
+            journal_result([self.poweroff] if exits is None else exits),
+            journal_result(rows),
+        ]
+        return script["require_empty_phases_boot"]()
+
+    def test_requires_the_phases_receipt_and_two_real_zero_readings(self):
+        self.write_receipt()
+        with self.assertRaises(ValueError):
+            self.verify(selected_rows(EMPTY_PRE3, RESET, POST))
+        self.run.assert_not_called()
+        self.write_receipt(self.phases_slot)
+        for tail in ((), (WAIT,), (WAIT, CONTACT)):
+            self.assertEqual(
+                self.verify(selected_rows(EMPTY_PRE3, RESET, POST, *tail)),
+                (BOOT_ID, INVOCATION),
+            )
+        prev, current = self.run.call_args_list[-2:]
+        self.assertIn(f"--boot={BOOT_ID}-1", prev.args[0])
+        pattern = next(
+            a.removeprefix("--grep=")
+            for a in current.args[0]
+            if a.startswith("--grep=")
+        )
+        self.assertRegex("mrgf-boot-v4 unexpected", pattern)
+        for option in (
+            f"--boot={BOOT_ID}",
+            f"_SYSTEMD_INVOCATION_ID={INVOCATION}",
+            "_SYSTEMD_UNIT=fprintd.service",
+            "_EXE=/usr/lib/fprintd",
+        ):
+            self.assertIn(option, current.args[0])
+        for messages in (
+            (),
+            (EMPTY_PRE3, RESET),
+            (EMPTY_PRE3, RESET, POST, RESET),
+            (EMPTY_PRE3, RESET, POST, CONTACT),
+            (PRE3, RESET, POST),
+            (EMPTY_PRE3.replace("available=0", "available=2"), RESET, POST),
+            (EMPTY_PRE3, RESET, POST.replace("pov_valid=0", "pov_valid=1")),
+            (EMPTY_PRE3, VERSION + "irq-low", RESET, POST),
+            (EMPTY_PRE3, "mrgf-boot-v3 future=PRIVATE", RESET, POST),
+            (EMPTY_PRE3, "mrgf-boot-v4 unexpected", RESET, POST),
+        ):
+            with self.subTest(messages=messages), self.assertRaises(ValueError):
+                self.verify(selected_rows(*messages))
+
+    def test_foreign_or_incomplete_driver_evidence_and_conflicting_exits(self):
+        self.write_receipt(self.phases_slot)
+        rows = selected_rows(EMPTY_PRE3, RESET, POST, WAIT)
+        for field, value in (
+            ("_BOOT_ID", "b" * 32),
+            ("_SYSTEMD_INVOCATION_ID", "b" * 32),
+            ("_EXE", "/other"),
+            ("_SYSTEMD_UNIT", "other.service"),
+            ("_PID", "3"),
+            ("__MONOTONIC_TIMESTAMP", "0"),
+            ("__MONOTONIC_TIMESTAMP", "120000001"),
+            ("__MONOTONIC_TIMESTAMP", None),
+        ):
+            with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                self.verify([rows[0], dict(rows[1], **{field: value}), *rows[2:]])
+        for exits in (
+            [],
+            [self.poweroff] * 2,
+            [self.poweroff, dict(self.poweroff, UNIT="reboot.target")],
+            [dict(self.poweroff, _PID="2")],
+            [dict(self.poweroff, _BOOT_ID=BOOT_ID)],
+            [dict(self.poweroff, JOB_RESULT="failed")],
+        ):
+            with self.subTest(exits=exits), self.assertRaises(ValueError):
+                self.verify(rows, exits)
+        for failed in (
+            journal_result(rows, code=1),
+            PermissionError(),
+            subprocess.TimeoutExpired([], 12),
+        ):
+            self.run.side_effect = [journal_result([self.poweroff]), failed]
+            with self.assertRaises(ValueError):
+                script["require_empty_phases_boot"]()
+
+    def test_retry_report_uses_only_its_own_receipt_and_phase_checks(self):
+        self.write_receipt(self.phases_slot, invocation="b" * 32)
+        self.assertIn("No retry", self.cli("--selected-retry"))
+        self.run.assert_not_called()
+        self.write_receipt(self.retry_slot)
+        other = selected_rows(EMPTY_PRE3, RESET, POST, invocation="b" * 32)
+        rows = selected_rows(
+            PRE3, CHECK + "ack-echo", VERSION + "ack-invalid", RESET, POST
+        )
+        self.run.side_effect = [journal_result(), journal_result(other + rows)]
+        text = self.cli("--selected-retry")
+        self.assertIn("retry after empty state", text)
+        self.assertIn("did not echo", text)
+        self.assertNotIn(EMPTY_PRE3, text)
+        self.run.side_effect = [
+            journal_result(),
+            journal_result(selected_rows(*FAILED_EXCHANGE)),
+        ]
+        self.assertIn("Legacy v3", self.cli("--selected-retry"))
 
 
 class PhasesReport(ReceiptReport):

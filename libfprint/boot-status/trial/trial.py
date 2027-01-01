@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 import zipfile
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 NORMAL = Path("/opt/huawei-mrgf-fprint")
@@ -31,7 +31,9 @@ class Profile:
         self.state = Path("/var/lib") / name
         self.entry = Path("/run") / name / "trial.env"
         self.drop = Path("/etc/systemd/system/fprintd.service.d") / drop
-        self.names = (LIB, "library.env", "select.sh", drop, "report.py")
+        self.names = ("library.env", "select.sh", drop, "report.py")
+        if digest is not None:
+            self.names = (LIB, *self.names)
 
 
 V3 = Profile(
@@ -44,6 +46,7 @@ PHASES = Profile(
     "74-mrgf-fp-version-phases.conf",
     "fd2dc74eb3bcdcb3ca70bea52a134359dbe85d84a614e77dbafcc911e9131619",
 )
+RETRY = Profile("mrgf-fp-retry-empty", "73-mrgf-fp-retry-empty.conf", None)
 
 
 def manifest(profile, files):
@@ -59,17 +62,17 @@ def check_library(profile, data):
 
 def pack(profile, library, output):
     here = Path(__file__).resolve().parent
-    data = library.read_bytes()
-    check_library(profile, data)
-    env_file = "phases.env" if profile is PHASES else "library.env"
+    env_file = "library.env" if profile is V3 else "phases.env"
     files = {
-        LIB: data,
         "library.env": (here / env_file).read_bytes(),
         "select.sh": (here / "select.sh").read_bytes(),
         profile.drop.name: (here / profile.drop.name).read_bytes(),
         "report.py": (here.parent / "report.py").read_bytes(),
         "profile": profile.name.encode("ascii"),
     }
+    if profile is not RETRY:
+        files[LIB] = library.read_bytes()
+        check_library(profile, files[LIB])
     files["checksums"] = manifest(profile, files)
     files["__main__.py"] = Path(__file__).read_bytes()
     with tempfile.TemporaryDirectory(dir=output.parent) as scratch:
@@ -85,7 +88,7 @@ def pack(profile, library, output):
 
 def payload(archive):
     with zipfile.ZipFile(archive) as bundle:
-        profiles = {p.name.encode("ascii"): p for p in (V3, PHASES)}
+        profiles = {p.name.encode("ascii"): p for p in (V3, PHASES, RETRY)}
         try:
             profile = profiles[bundle.read("profile")]
         except KeyError:
@@ -95,7 +98,8 @@ def payload(archive):
         ):
             raise ValueError("安装包文件清单不符")
         files = {name: bundle.read(name) for name in profile.names}
-        check_library(profile, files[LIB])
+        if profile is not RETRY:
+            check_library(profile, files[LIB])
         files["checksums"] = manifest(profile, files)
         if files["checksums"] != bundle.read("checksums"):
             raise ValueError("安装包内容与校验清单不符")
@@ -130,12 +134,12 @@ def sync_directory(path):
 
 
 @contextmanager
-def state_lock(state, create=False):
+def state_lock(state, create=False, *, shared=False):
     trusted_directory(state.parent)
     trusted_directory(state, 0o700 if create else None)
     fd = os.open(state, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        fcntl.flock(fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
         yield
     finally:
         os.close(fd)
@@ -225,7 +229,9 @@ def check_loaded(profile):
     env = props.get("EnvironmentFiles", "").split()
     # A deployed 75 still expects its optional environment file to be last.
     has_v3 = str(V3.drop) in drops
-    suffix = [profile, V3] if profile is PHASES and has_v3 else [profile]
+    suffix = [RETRY, PHASES] if profile is RETRY else [profile]
+    if profile is not V3 and has_v3:
+        suffix.append(V3)
     expected_drops = [p for p in drops if Path(p).name == "70-mrgf-fp-status.conf"]
     expected_drops += [str(p.drop) for p in suffix]
     tail = []
@@ -238,6 +244,8 @@ def check_loaded(profile):
         )
         if item is PHASES:
             selector += " --version-phases"
+        elif item is RETRY:
+            selector += " --retry-empty"
         commands.extend((f"/usr/bin/rm -f -- {item.entry}", selector))
     pre = re.findall(
         r"argv\[\]=([^;]+?) ; ignore_errors=(yes|no) ;", props.get("ExecStartPre", "")
@@ -253,8 +261,8 @@ def check_loaded(profile):
         and props.get("RuntimeDirectoryMode") == "0700"
         and props.get("RuntimeDirectoryPreserve") == "no"
         and env[-len(tail) :] == tail
-        and env.count(str(profile.entry)) == 1
-        and (profile is not PHASES or env.count(str(V3.entry)) == int(has_v3))
+        and all(env.count(str(item.entry)) == 1 for item in suffix)
+        and (profile is V3 or env.count(str(V3.entry)) == int(has_v3))
         and all(str(item.state / "slot") in writable for item in suffix)
         and selected_commands == [(cmd, "yes") for cmd in commands]
         and "path=/usr/lib/fprintd ;" in props.get("ExecStart", "")
@@ -299,8 +307,12 @@ def outcome(profile):
     if os.path.lexists(state / "disabled"):
         return "已撤销。"
     if os.path.lexists(state / "slot/used"):
-        option = "--selected-phases" if profile is PHASES else "--selected"
-        return f"该次名额已占用。可运行 python3 -I -S -B {profile.base}/report.py {option}。"
+        option = {
+            V3: "--selected",
+            PHASES: "--selected-phases",
+            RETRY: "--selected-retry",
+        }[profile]
+        return f"该次名额已占用。可运行 sudo -- /usr/bin/python3 -I -S -B {profile.base}/report.py {option}。"
     if not os.path.lexists(state / "armed"):
         return "尚未启用。"
     _, deadline = arm_record(state)
@@ -314,6 +326,83 @@ def outcome(profile):
     )
 
 
+def verified_empty_boot():
+    # The isolated zipapp contains the same report module as the installed copy.
+    from report import require_empty_phases_boot
+
+    return require_empty_phases_boot()
+
+
+def retry_source(files, *, check_history):
+    """Read the 74 receipt under its shared lock. Never write to that profile."""
+    used = PHASES.state / "slot/used"
+    if os.path.lexists(PHASES.state / "disabled"):
+        raise ValueError("细分实验已停用，保留原记录，本次复测未启用")
+    if not os.path.lexists(used):
+        raise ValueError("细分实验尚未选中启动，保留原名额，本次复测未启用")
+    for directory in (PHASES.state, used.parent, used):
+        trusted_directory(directory)
+        if stat.S_IMODE(directory.stat().st_mode) != 0o700:
+            raise ValueError("细分实验回执目录权限有误")
+    source = {}
+    for name, pattern, size in (
+        ("boot", UUID, 37),
+        ("invocation", r"[0-9a-f]{32}", 33),
+    ):
+        path = used / name
+        meta = path.lstat()
+        if not (
+            stat.S_ISREG(meta.st_mode)
+            and meta.st_uid == os.geteuid()
+            and stat.S_IMODE(meta.st_mode) == 0o600
+            and meta.st_size == size
+        ):
+            raise ValueError("细分实验回执的类型、所有者、权限或长度有误")
+        data = path.read_bytes()
+        if not re.fullmatch((pattern + "\n").encode("ascii"), data):
+            raise ValueError("细分实验回执格式错误")
+        source[f"source-{name}"] = data
+
+    # The original manager still owns the older report and selector.
+    trusted_directory(PHASES.base)
+    library = PHASES.base / LIB
+    meta = library.lstat()
+    if not (
+        stat.S_IMODE(PHASES.base.stat().st_mode) == 0o755
+        and stat.S_ISREG(meta.st_mode)
+        and meta.st_uid == os.geteuid()
+        and stat.S_IMODE(meta.st_mode) == 0o755
+    ):
+        raise ValueError("细分实验库的类型、所有者或权限有误")
+    check_library(PHASES, library.read_bytes())
+    if not same_file(PHASES.base / "library.env", files["library.env"], 0o644):
+        raise ValueError("缺少细分实验的加载配置")
+    drop = PHASES.drop
+    meta = drop.lstat()
+    if not (
+        stat.S_ISREG(meta.st_mode)
+        and meta.st_uid == os.geteuid()
+        and stat.S_IMODE(meta.st_mode) == 0o644
+        and same_file(PHASES.base / drop.name, drop.read_bytes(), 0o644)
+    ):
+        raise ValueError("细分实验的服务配置与原件不符")
+    check_resolution([PHASES.base, NORMAL])
+    if check_history:
+        boot, invocation = verified_empty_boot()
+        if (
+            boot.encode("ascii") + b"\n" != source["source-boot"].replace(b"-", b"")
+            or invocation.encode("ascii") + b"\n" != source["source-invocation"]
+        ):
+            raise ValueError("细分实验回执与核验的日志不一致")
+    return source
+
+
+def check_saved_source(source):
+    for name, data in source.items():
+        if not same_file(RETRY.state / name, data, 0o600):
+            raise ValueError("复测所依据的原回执记录缺失")
+
+
 def install(profile, files):
     if MODEL.read_text().strip() != "MRGF-XX":
         raise ValueError("此安装包适用于 MRGF-XX")
@@ -324,20 +413,47 @@ def install(profile, files):
     trusted_directory(base.parent)
     trusted_directory(drop.parent)
     check_resolution([NORMAL])
-    with state_lock(state, create=True):
+    with ExitStack() as locks:
+        source = {}
+        if profile is RETRY:
+            # Preserve terminal results even if the source journals have rotated.
+            if os.path.lexists(state):
+                trusted_directory(state)
+                if os.path.lexists(state / "disabled") or os.path.lexists(
+                    state / "slot/used"
+                ):
+                    print(outcome(profile))
+                    return
+            if not os.path.lexists(PHASES.state):
+                raise ValueError("缺少细分实验的状态目录，请先核对原实验")
+            locks.enter_context(state_lock(PHASES.state, shared=True))
+            source = retry_source(files, check_history=True)
+            if same_file(drop, files[drop.name], 0o644):
+                # A previous install may have stopped just before daemon-reload.
+                # Only recover our own complete deployment, then check the full unit.
+                check_saved_source(source)
+                inspect_payload(base, files)
+            else:
+                check_loaded(PHASES)
+        locks.enter_context(state_lock(state, create=True))
         if os.path.lexists(state / "disabled") or os.path.lexists(state / "slot/used"):
             print(outcome(profile))
             return
         trusted_directory(state / "slot", 0o700)
         same_file(drop, files[drop.name], 0o644)  # 先检查已存在的同名配置。
+        for name, data in source.items():
+            put_once(state / name, data, 0o600)
         inspect_payload(base, files, install=True)
-        check_resolution([base, NORMAL])
+        if profile is not RETRY:
+            check_resolution([base, NORMAL])
         put_once(drop, files[drop.name], 0o644)
         run("/usr/bin/systemctl", "daemon-reload")
         check_loaded(profile)
         if not os.path.lexists(state / "armed"):
             deadline = int(time.time()) + 7 * 86400
             put_once(state / "armed", f"{boot}\n{deadline}\n".encode("ascii"), 0o600)
+        if profile is RETRY:
+            print("已核对细分实验回执，首次硬复位前后均为 0/0，原始记录已保留。")
         print(outcome(profile))
 
 
@@ -381,6 +497,11 @@ def status(profile, files):
                 raise ValueError("实验状态目录权限或当前服务配置有误")
             inspect_payload(profile.base, files)
             check_loaded(profile)
+            if profile is RETRY and not os.path.lexists(state / "slot/used"):
+                if stat.S_IMODE((state / "slot").stat().st_mode) != 0o700:
+                    raise ValueError("复测名额目录权限有误")
+                with state_lock(PHASES.state, shared=True):
+                    check_saved_source(retry_source(files, check_history=False))
         print(outcome(profile))
 
 
@@ -400,9 +521,16 @@ def main():
         )
         packing.add_argument("library", type=Path)
         packing.add_argument("output", type=Path)
+        retry = actions.add_parser(
+            "pack-after-empty", help="为细分实验首次读到零帧的机器生成一次独立复测包"
+        )
+        retry.add_argument("output", type=Path)
     args = parser.parse_args()
     if args.action == "pack":
         pack(PHASES if args.version_phases else V3, args.library, args.output)
+        return
+    if args.action == "pack-after-empty":
+        pack(RETRY, None, args.output)
         return
     if os.geteuid() != 0:
         raise ValueError("请在本机终端通过 sudo 运行此操作")

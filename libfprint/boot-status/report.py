@@ -13,6 +13,7 @@ from typing import NamedTuple
 
 SELECTED_SLOT = "/var/lib/mrgf-fp-version-trial/slot/used"
 PHASES_SLOT = "/var/lib/mrgf-fp-version-phases/slot/used"
+RETRY_SLOT = "/var/lib/mrgf-fp-retry-empty/slot/used"
 BOOT_RECEIPT = rb"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\n"
 INVOCATION_RECEIPT = rb"[0-9a-f]{32}\n"
 NO_V3_READING = (
@@ -99,8 +100,8 @@ def receipt_id(slot, name, pattern):
     return data[:-1].decode("ascii")
 
 
-def selected_receipt(*, phases=False):
-    path = PHASES_SLOT if phases else SELECTED_SLOT
+def selected_receipt(*, phases=False, retry=False):
+    path = RETRY_SLOT if retry else PHASES_SLOT if phases else SELECTED_SLOT
     try:
         slot = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except FileNotFoundError:
@@ -211,7 +212,7 @@ def ineligible_version_pre(tag):
     return None
 
 
-def confirmed_post_reset(records):
+def post_reset_state(records):
     if len(records) < 2:
         return None
     reset, post, *tail = records
@@ -223,10 +224,77 @@ def confirmed_post_reset(records):
         (VERIFY_WAIT, CONTACT),
     ):
         return None
-    state = FIELDS.fullmatch(post.tag.removeprefix(POST))
+    return FIELDS.fullmatch(post.tag.removeprefix(POST))
+
+
+def confirmed_post_reset(records):
+    state = post_reset_state(records)
     if state:
         return f"Post-reset state  pov_valid={state[1]}  available={state[2]}"
     return None
+
+
+def require_empty_phases_boot():
+    """Require the selected 74 invocation, with two confirmed 0/0 observations."""
+    try:
+        receipt = selected_receipt(phases=True)
+        if receipt is None:
+            raise ValueError("missing receipt")
+        boot, invocation = receipt
+        exits = list(
+            journal(
+                f"{boot}-1",
+                "_PID=1",
+                "JOB_RESULT=done",
+                "UNIT=poweroff.target",
+                "UNIT=reboot.target",
+            )
+        )
+        if len(exits) != 1 or not (
+            exits[0].get("_PID") == "1"
+            and exits[0].get("UNIT") == "poweroff.target"
+            and exits[0].get("JOB_RESULT") == "done"
+            and exits[0].get("_BOOT_ID") != boot
+            and re.fullmatch(r"[0-9a-f]{32}", exits[0].get("_BOOT_ID", ""))
+        ):
+            raise ValueError("missing or ambiguous poweroff")
+        records = []
+        for event in journal(
+            boot,
+            # Include unknown versions so an unexpected step cannot disappear.
+            "--grep=^mrgf-boot-",
+            "_SYSTEMD_UNIT=fprintd.service",
+            "_EXE=/usr/lib/fprintd",
+            f"_SYSTEMD_INVOCATION_ID={invocation}",
+        ):
+            tag = label(event)
+            stamp = event["__MONOTONIC_TIMESTAMP"]
+            if not (
+                from_driver(event)
+                and event.get("_BOOT_ID") == boot
+                and event.get("_SYSTEMD_INVOCATION_ID") == invocation
+                and tag
+                and re.fullmatch(r"[0-9]{1,9}", stamp)
+                and int(stamp) <= 120_000_000
+            ):
+                raise ValueError("ambiguous driver record")
+            records.append(Observation(int(stamp), event.get("_PID"), invocation, tag))
+    except JOURNAL_ERRORS as error:
+        raise ValueError(
+            "未能核实细分实验回执、关机或驱动记录，请检查 --selected-phases 和系统日志"
+        ) from error
+    before = ineligible_version_pre(records[0].tag) if records else None
+    after = post_reset_state(records[1:])
+    if not (
+        before
+        and after
+        and before.groups() == after.groups() == ("0", "0")
+        and same_instance_in_order(records)
+    ):
+        raise ValueError(
+            "细分实验缺少同次调用中复位前后均为 0/0 的完整记录，请查看 --selected-phases"
+        )
+    return receipt
 
 
 def version_comparison(records, *, phases=False):
@@ -328,13 +396,15 @@ def comparison(records, *, selected=False, phases=False):
     )
 
 
-def report(boot, *, invocation=None, phases=False):
+def report(boot, *, invocation=None, phases=False, retry=False):
     selected = invocation is not None
     title = f"Boot {boot}"
     driver_filters = ()
     if selected:
         title = f"Selected boot {boot}, fprintd invocation {invocation}"
-        if phases:
+        if retry:
+            title += " (retry after empty state)"
+        elif phases:
             title += " (version-phases trial)"
         driver_filters = (
             "_EXE=/usr/lib/fprintd",
@@ -405,10 +475,12 @@ def report(boot, *, invocation=None, phases=False):
         print("No early MCU status record visible. Result unknown.")
 
 
-def report_selected(*, phases=False):
+def report_selected(*, phases=False, retry=False):
     trial = "version-phases trial" if phases else "version trial"
+    if retry:
+        trial = "retry after empty state"
     try:
-        receipt = selected_receipt(phases=phases)
+        receipt = selected_receipt(phases=phases, retry=retry)
     except PermissionError:
         print(
             f"Permission required to read the {trial} selection receipt. "
@@ -426,7 +498,7 @@ def report_selected(*, phases=False):
         return
     boot, invocation = receipt
     try:
-        report(boot, invocation=invocation, phases=phases)
+        report(boot, invocation=invocation, phases=phases or retry, retry=retry)
     except JOURNAL_ERRORS:
         print(
             "Selected trial journal incomplete or unreadable. Result unknown. "
@@ -448,9 +520,14 @@ def main(argv=None):
         action="store_true",
         help="read the recorded one-time version-phases trial",
     )
+    modes.add_argument(
+        "--selected-retry",
+        action="store_true",
+        help="read the single retry after an empty first reading",
+    )
     args = parser.parse_args(argv)
-    if args.selected or args.selected_phases:
-        report_selected(phases=args.selected_phases)
+    if args.selected or args.selected_phases or args.selected_retry:
+        report_selected(phases=args.selected_phases, retry=args.selected_retry)
         return
     boot = args.boot or 0
     if boot > 0:
