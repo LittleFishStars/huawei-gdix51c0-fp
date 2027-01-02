@@ -212,7 +212,15 @@ mrgf_version_packet_failure (const guint8 *packet, gsize size, guint8 request, g
   else if (packet[GOODIX_WIRE_COMMAND_HEADER_SIZE] != request)
     check = "ack-echo";
   else
+#ifdef MRGF_ACK_FLAGS
+    {
+      g_message ("mrgf-boot-v3 check=ack-flags observed=0x%02x",
+                 (guint) packet[GOODIX_WIRE_COMMAND_HEADER_SIZE + 1]);
+      return "ack-invalid";
+    }
+#else
     check = "ack-flags";
+#endif
 
   g_message ("mrgf-boot-v3 check=%s", check);
   return ack ? "ack-invalid" : "reply-invalid";

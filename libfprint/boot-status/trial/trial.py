@@ -27,9 +27,11 @@ UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 
 
 class Profile:
-    def __init__(self, name, drop, digest):
+    def __init__(self, name, drop, digest, *, env_file="library.env", selector_flag=""):
         self.name = name
         self.digest = digest
+        self.env_file = env_file
+        self.selector_flag = selector_flag
         self.base = Path("/opt") / name
         self.state = Path("/var/lib") / name
         self.entry = Path("/run") / name / "trial.env"
@@ -48,13 +50,31 @@ PHASES = Profile(
     "mrgf-fp-version-phases",
     "74-mrgf-fp-version-phases.conf",
     "fd2dc74eb3bcdcb3ca70bea52a134359dbe85d84a614e77dbafcc911e9131619",
+    env_file="phases.env",
+    selector_flag="--version-phases",
 )
-RETRY = Profile("mrgf-fp-retry-empty", "73-mrgf-fp-retry-empty.conf", None)
+RETRY = Profile(
+    "mrgf-fp-retry-empty",
+    "73-mrgf-fp-retry-empty.conf",
+    None,
+    env_file="phases.env",
+    selector_flag="--retry-empty",
+)
 COUNTERS = Profile(
     "mrgf-fp-pov-counters",
     "72-mrgf-fp-pov-counters.conf",
     "c4ffd1107c772816dee631572c91cd3860ebe52eaa1546238efc96c87b5fc8e6",
+    env_file="counters.env",
+    selector_flag="--pov-counters",
 )
+ACK_FLAGS = Profile(
+    "mrgf-fp-ack-flags",
+    "71-mrgf-fp-ack-flags.conf",
+    "f425ce0c9352f23f3035cda02f9fea65bf567dd3e1f9d37008f469d08fd9fae7",
+    env_file="ack-flags.env",
+    selector_flag="--ack-flags",
+)
+DROP_ORDER = (ACK_FLAGS, COUNTERS, RETRY, PHASES, V3)
 
 
 def manifest(profile, files):
@@ -70,11 +90,8 @@ def check_library(profile, data):
 
 def pack(profile, library, output):
     here = Path(__file__).resolve().parent
-    env_file = "library.env" if profile is V3 else "phases.env"
-    if profile is COUNTERS:
-        env_file = "counters.env"
     files = {
-        "library.env": (here / env_file).read_bytes(),
+        "library.env": (here / profile.env_file).read_bytes(),
         "select.sh": (here / "select.sh").read_bytes(),
         profile.drop.name: (here / profile.drop.name).read_bytes(),
         "report.py": (here.parent / "report.py").read_bytes(),
@@ -98,7 +115,7 @@ def pack(profile, library, output):
 
 def payload(archive):
     with zipfile.ZipFile(archive) as bundle:
-        profiles = {p.name.encode("ascii"): p for p in (V3, PHASES, RETRY, COUNTERS)}
+        profiles = {p.name.encode("ascii"): p for p in DROP_ORDER}
         try:
             profile = profiles[bundle.read("profile")]
         except KeyError:
@@ -240,11 +257,9 @@ def check_loaded(profile):
     env = props.get("EnvironmentFiles", "").split()
     # A deployed 75 still expects its optional environment file to be last.
     has_v3 = str(V3.drop) in drops
-    suffix = [RETRY, PHASES] if profile is RETRY else [profile]
-    if profile is COUNTERS:
-        suffix = [COUNTERS, RETRY, PHASES]
-    if profile is not V3 and has_v3:
-        suffix.append(V3)
+    suffix = DROP_ORDER[DROP_ORDER.index(profile) :]
+    if profile is not V3 and not has_v3:
+        suffix = suffix[:-1]
     expected_drops = [p for p in drops if Path(p).name == "70-mrgf-fp-status.conf"]
     expected_drops += [str(p.drop) for p in suffix]
     tail = []
@@ -255,12 +270,8 @@ def check_loaded(profile):
             "/usr/bin/timeout --kill-after=0.2 1 /usr/bin/bash --noprofile --norc "
             f"{item.base}/select.sh"
         )
-        if item is PHASES:
-            selector += " --version-phases"
-        elif item is RETRY:
-            selector += " --retry-empty"
-        elif item is COUNTERS:
-            selector += " --pov-counters"
+        if item.selector_flag:
+            selector += f" {item.selector_flag}"
         commands.extend((f"/usr/bin/rm -f -- {item.entry}", selector))
     pre = re.findall(
         r"argv\[\]=([^;]+?) ; ignore_errors=(yes|no) ;", props.get("ExecStartPre", "")
@@ -327,6 +338,7 @@ def outcome(profile):
             PHASES: "--selected-phases",
             RETRY: "--selected-retry",
             COUNTERS: "--selected-counters",
+            ACK_FLAGS: "--selected-ack-flags",
         }[profile]
         return f"该次名额已占用。可运行 sudo -- /usr/bin/python3 -I -S -B {profile.base}/report.py {option}。"
     if not os.path.lexists(state / "armed"):
@@ -401,7 +413,12 @@ def verified_empty_boot(journal_files=()):
 def completed_receipt(profile, *, disabled_ok=False):
     """Read a complete prior reservation under the owner's shared lock."""
     used = profile.state / "slot/used"
-    description = {PHASES: "细分实验", RETRY: "零帧复测", V3: "原版实验"}[profile]
+    description = {
+        V3: "原版实验",
+        PHASES: "细分实验",
+        RETRY: "零帧复测",
+        COUNTERS: "计数实验",
+    }[profile]
     if not disabled_ok and os.path.lexists(profile.state / "disabled"):
         raise ValueError(f"{description}已停用，保留原记录，本次复测未启用")
     if not os.path.lexists(used):
@@ -481,14 +498,15 @@ def check_saved_source(source, profile=RETRY):
             raise ValueError("复测所依据的原回执记录缺失")
 
 
-def counters_source(locks):
-    """Require the two completed trials, without reading old journals or borrowing a library."""
+def counters_source(locks, profile=COUNTERS):
+    """Check prior reservations under shared locks without reading old journals."""
     if any(
         os.path.lexists(p) or p.parent.is_symlink()
-        for p in (LEGACY_ENTRY, COUNTERS.entry)
+        for p in (LEGACY_ENTRY, profile.entry)
     ):
         raise ValueError("仍有临时实验环境，请等该次指纹服务结束")
-    for older in (PHASES, RETRY, V3):
+    required = (PHASES, RETRY, COUNTERS) if profile is ACK_FLAGS else (PHASES, RETRY)
+    for older in (*required, V3):
         if os.path.lexists(older.entry) or older.entry.parent.is_symlink():
             raise ValueError("先前实验仍有临时环境，请等该次指纹服务结束")
         if older is V3 and not os.path.lexists(older.state):
@@ -504,12 +522,19 @@ def counters_source(locks):
                 completed_receipt(older, disabled_ok=disabled)
             continue
         check_previous_drop(older)
-    phases = completed_receipt(PHASES)
-    retry = completed_receipt(RETRY)
-    check_saved_source(phases)
-    if any(phases[key] == retry[key] for key in phases):
-        raise ValueError("细分实验与复测需要独立的启动和服务调用记录")
-    return retry
+    receipts = []
+    for older in required:
+        receipt = completed_receipt(older)
+        if receipts:
+            check_saved_source(receipts[-1], older)
+            if any(
+                receipt[key] == previous[key]
+                for previous in receipts
+                for key in receipt
+            ):
+                raise ValueError("各次实验需要独立的启动和服务调用记录")
+        receipts.append(receipt)
+    return receipts[-1]
 
 
 def install(profile, files, *, snapshot=None):
@@ -526,7 +551,7 @@ def install(profile, files, *, snapshot=None):
     check_resolution([NORMAL])
     with ExitStack() as locks:
         source = {}
-        if profile in (RETRY, COUNTERS):
+        if profile in (RETRY, COUNTERS, ACK_FLAGS):
             # Preserve terminal results even if the source journals have rotated.
             if os.path.lexists(state):
                 trusted_directory(state)
@@ -535,20 +560,20 @@ def install(profile, files, *, snapshot=None):
                 ):
                     print(outcome(profile))
                     return
-            if profile is COUNTERS:
-                source = counters_source(locks)
-            else:
+            if profile is RETRY:
                 if not os.path.lexists(PHASES.state):
                     raise ValueError("缺少细分实验的状态目录，请先核对原实验")
                 locks.enter_context(state_lock(PHASES.state, shared=True))
                 source = retry_source(files, check_history=True, snapshot=snapshot)
+            else:
+                source = counters_source(locks, profile)
             if same_file(drop, files[drop.name], 0o644):
                 # A previous install may have stopped just before daemon-reload.
                 # Only recover our own complete deployment, then check the full unit.
                 check_saved_source(source, profile)
                 inspect_payload(base, files)
             else:
-                check_loaded(RETRY if profile is COUNTERS else PHASES)
+                check_loaded(DROP_ORDER[DROP_ORDER.index(profile) + 1])
         locks.enter_context(state_lock(state, create=True))
         if os.path.lexists(state / "disabled") or os.path.lexists(state / "slot/used"):
             print(outcome(profile))
@@ -613,17 +638,17 @@ def status(profile, files):
                 raise ValueError("实验状态目录权限或当前服务配置有误")
             inspect_payload(profile.base, files)
             check_loaded(profile)
-            if profile in (RETRY, COUNTERS) and not os.path.lexists(
+            if profile in (RETRY, COUNTERS, ACK_FLAGS) and not os.path.lexists(
                 state / "slot/used"
             ):
                 if stat.S_IMODE((state / "slot").stat().st_mode) != 0o700:
                     raise ValueError("复测名额目录权限有误")
-                if profile is COUNTERS:
-                    with ExitStack() as locks:
-                        check_saved_source(counters_source(locks), profile)
-                else:
+                if profile is RETRY:
                     with state_lock(PHASES.state, shared=True):
                         check_saved_source(retry_source(files, check_history=False))
+                else:
+                    with ExitStack() as locks:
+                        check_saved_source(counters_source(locks, profile), profile)
         print(outcome(profile))
 
 
@@ -650,12 +675,19 @@ def main():
             "pack", help="从源码和固定摘要的实验库生成本机安装包"
         )
         variants = packing.add_mutually_exclusive_group()
-        variants.add_argument(
-            "--version-phases", action="store_true", help="选择版本查询分阶段诊断库"
-        )
-        variants.add_argument(
-            "--pov-counters", action="store_true", help="选择含开机采集计数的独立诊断库"
-        )
+        packing.set_defaults(profile=V3)
+        for profile, help_text in (
+            (PHASES, "选择版本查询分阶段诊断库"),
+            (COUNTERS, "选择含开机采集计数的独立诊断库"),
+            (ACK_FLAGS, "选择记录版本确认标志的独立诊断库"),
+        ):
+            variants.add_argument(
+                profile.selector_flag,
+                dest="profile",
+                action="store_const",
+                const=profile,
+                help=help_text,
+            )
         packing.add_argument("library", type=Path)
         packing.add_argument("output", type=Path)
         retry = actions.add_parser(
@@ -664,8 +696,7 @@ def main():
         retry.add_argument("output", type=Path)
     args = parser.parse_args()
     if args.action == "pack":
-        profile = PHASES if args.version_phases else V3
-        pack(COUNTERS if args.pov_counters else profile, args.library, args.output)
+        pack(args.profile, args.library, args.output)
         return
     if args.action == "pack-after-empty":
         pack(RETRY, None, args.output)

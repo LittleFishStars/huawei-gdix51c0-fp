@@ -41,7 +41,7 @@ typedef enum {
   PRE_BAD_SUM, PRE_NEW_LAYOUT, POST_BAD_SUM, POST_NEW_LAYOUT, STILL_HIGH,
   VERSION_STILL_HIGH, POST_BUSY, DEADLINE_AT_POST,
   BUSY_INITIAL, BUSY_AFTER_HEADER, SHORT_WRITE, NO_ACK, SHORT_ACK, IRQ_LOST, IRQ_READ_ERROR,
-  ACK_OUTER_SIZE, ACK_OUTER_TYPE, ACK_FIELDS,
+  ACK_OUTER_SIZE, ACK_OUTER_TYPE, ACK_OUTER_CHECKSUM, ACK_FIELDS,
   VERSION_SIZE, SHORT_VERSION, REPLY_FIELDS, VERSION_FAMILY, VERSION_DIGIT,
   VERSION_NUL, DIFFERENT_VERSION, DOCUMENTED_VERSION, POST_SHORT_READ, DEADLINE_AT_ACK,
   CANCEL_INITIAL, CANCEL_AT_ACK, CANCEL_AFTER_VERSION, CANCEL_D5,
@@ -62,6 +62,7 @@ typedef struct {
   guint writes, reads;
   const char *pre, *version, *after, *check;
   PacketChanges changes;
+  guint8 replacement_flags;
 } Case;
 
 #ifdef MRGF_POV_COUNTERS
@@ -76,11 +77,19 @@ typedef struct {
 #define IDENTIFY FPI_DEVICE_ACTION_IDENTIFY
 
 #define CASE(name, action, fault, writes, reads, pre, version, after) \
-  { name, action, fault, writes, reads, pre, version, after, NULL, 0 }
+  { name, action, fault, writes, reads, pre, version, after, NULL, 0, 0 }
+#define ACK_WITH_FLAGS(name, changes, check, flags) \
+  { name, VERIFY, ACK_FIELDS, 8, 4, HAS_DATA, "ack-invalid", NULL, check, changes, flags }
 #define ACK(name, changes, check) \
-  { name, VERIFY, ACK_FIELDS, 8, 4, HAS_DATA, "ack-invalid", NULL, check, changes }
+  ACK_WITH_FLAGS (name, changes, check, 0x06)
+#ifdef MRGF_ACK_FLAGS
+#define FLAGS_CHECK(flags) "ack-flags observed=" #flags
+#else
+#define FLAGS_CHECK(flags) "ack-flags"
+#endif
+#define ACK_FLAGS(name, flags) ACK_WITH_FLAGS (name, WRONG_FLAGS, FLAGS_CHECK (flags), flags)
 #define REPLY(name, changes, check) \
-  { name, VERIFY, REPLY_FIELDS, 8, 6, HAS_DATA, "reply-invalid", NULL, check, changes }
+  { name, VERIFY, REPLY_FIELDS, 8, 6, HAS_DATA, "reply-invalid", NULL, check, changes, 0 }
 
 static const Case cases[] = {
   CASE ("retained", VERIFY, OK, 12, 8, HAS_DATA, "ok", HAS_DATA),
@@ -103,6 +112,7 @@ static const Case cases[] = {
   CASE ("irq-read-error-after-ack", VERIFY, IRQ_READ_ERROR, 8, 4, HAS_DATA, "io", NULL),
   CASE ("ack-outer-size", VERIFY, ACK_OUTER_SIZE, 8, 3, HAS_DATA, "header", NULL),
   CASE ("ack-outer-type", VERIFY, ACK_OUTER_TYPE, 8, 3, HAS_DATA, "header", NULL),
+  CASE ("ack-outer-checksum", VERIFY, ACK_OUTER_CHECKSUM, 8, 3, HAS_DATA, "header", NULL),
   ACK ("ack-inner-zero", INNER_ZERO, "ack-length"),
   ACK ("ack-inner-short", INNER_SHORT, "ack-length"),
   ACK ("ack-inner-long", INNER_LONG, "ack-length"),
@@ -111,7 +121,16 @@ static const Case cases[] = {
   ACK ("ack-null-checksum", NULL_SUM, "ack-checksum"),
   ACK ("ack-command", WRONG_COMMAND, "ack-command"),
   ACK ("ack-echo", WRONG_ECHO, "ack-echo"),
-  ACK ("ack-status", WRONG_FLAGS, "ack-flags"),
+  ACK_FLAGS ("ack-status", 0x06),
+  ACK_FLAGS ("ack-flags-zero", 0x00),
+  ACK_FLAGS ("ack-flags-low-hex", 0x0a),
+  ACK_FLAGS ("ack-flags-genuine-zero-checksum", 0x4f),
+  ACK_FLAGS ("ack-flags-genuine-88-checksum", 0xc7),
+  ACK_FLAGS ("ack-flags-high-bit", 0x80),
+  ACK_FLAGS ("ack-flags-all-bits", 0xff),
+  ACK ("ack-length-before-flags", INNER_LONG | WRONG_FLAGS, "ack-length"),
+  ACK ("ack-checksum-before-flags", BAD_SUM | WRONG_FLAGS, "ack-checksum"),
+  ACK ("ack-null-checksum-before-flags", NULL_SUM | WRONG_FLAGS, "ack-checksum"),
   ACK ("ack-length-before-checksum", INNER_SHORT | BAD_SUM, "ack-length"),
   ACK ("ack-checksum-before-command", BAD_SUM | WRONG_COMMAND, "ack-checksum"),
   ACK ("ack-command-before-echo", WRONG_COMMAND | WRONG_ECHO | WRONG_FLAGS, "ack-command"),
@@ -163,6 +182,7 @@ static struct {
   FakeDevice dev;
   Fault fault;
   PacketChanges changes;
+  guint8 replacement_flags;
   gint64 start, now, release_at;
   guint writes, reads, polls, model_reads;
   Packet pending;
@@ -302,7 +322,7 @@ __wrap_write (int fd, const void *buf, size_t len)
 }
 
 static void
-change_command (Packet packet, guint8 *body, guint size, PacketChanges changes)
+change_command (Packet packet, guint8 *body, guint size, PacketChanges changes, guint8 flags)
 {
   guint checksum_at = size - 1;
 
@@ -322,12 +342,12 @@ change_command (Packet packet, guint8 *body, guint size, PacketChanges changes)
   if (changes & WRONG_ECHO)
     body[GOODIX_WIRE_COMMAND_HEADER_SIZE] = 0xf0;
   if (changes & WRONG_FLAGS)
-    body[GOODIX_WIRE_COMMAND_HEADER_SIZE + 1] = 6;
+    body[GOODIX_WIRE_COMMAND_HEADER_SIZE + 1] = flags;
 
   body[checksum_at] = goodix_wire_checksum (body, checksum_at);
-  if (changes == WRONG_COMMAND)
+  if (changes == WRONG_COMMAND || (changes == WRONG_FLAGS && flags == 0xc7))
     g_assert_cmpuint (body[checksum_at], ==, GOODIX_WIRE_NULL_CHECKSUM);
-  if (changes == WRONG_ECHO)
+  if (changes == WRONG_ECHO || (changes == WRONG_FLAGS && flags == 0x4f))
     g_assert_cmpuint (body[checksum_at], ==, 0);
   if (changes & BAD_SUM)
     body[checksum_at] ^= 1;
@@ -376,7 +396,7 @@ fill_body (Packet packet, guint8 *body, guint size)
       cmd = 0xb0;
       data_size = 2;
       data[0] = 0xa8;
-      data[1] = 7;
+      data[1] = sim.fault == SHORT_ACK ? 0xff : 0x07;
     }
   else if (packet == VERSION_PACKET)
     {
@@ -412,7 +432,7 @@ fill_body (Packet packet, guint8 *body, guint size)
   g_assert_true (goodix_wire_encode_command (cmd, data, data_size, body, size, NULL));
   if ((packet == ACK_PACKET && sim.fault == ACK_FIELDS) ||
       (packet == VERSION_PACKET && sim.fault == REPLY_FIELDS))
-    change_command (packet, body, size, sim.changes);
+    change_command (packet, body, size, sim.changes, sim.replacement_flags);
   if (damage_checksum)
     body[size - 1] ^= 1;
 }
@@ -447,6 +467,8 @@ __wrap_ioctl (int fd, unsigned long request, ...)
           (packet == VERSION_PACKET && sim.fault == VERSION_SIZE))
         size = 65535;
       goodix_wire_encode_outer_header (outer, size, rx);
+      if (packet == ACK_PACKET && sim.fault == ACK_OUTER_CHECKSUM)
+        rx[3] ^= 1;
       sim.read_header = TRUE;
       if ((packet == ACK_PACKET && sim.fault == DEADLINE_AT_ACK) ||
           (packet == POST_STATE && sim.fault == DEADLINE_AT_POST))
@@ -566,7 +588,7 @@ fake_tls_free (gpointer session G_GNUC_UNUSED)
 static void
 record_message (const char *domain, GLogLevelFlags level, const char *message, gpointer user)
 {
-  /* The simulated pre-state IRQ drops after 3.5 ms. Both modes must have
+  /* The simulated pre-state IRQ drops after 3.5 ms. All modes must have
    * completed exactly this exchange when logging each field/version event
    * and again immediately before falling back to the normal reset. */
 #define ACK_BUS " irq sleep1000 irq sleep1000 irq sleep1000 irq sleep1000 irq" \
@@ -668,6 +690,7 @@ run_case (const Case *test, gboolean phases, gboolean fail_d5)
   sim.messages = g_ptr_array_new_with_free_func (g_free);
   sim.fault = test->fault;
   sim.changes = test->changes;
+  sim.replacement_flags = test->replacement_flags;
   sim.fail_d5 = fail_d5 || test->fault == D5_FAIL;
   if (test->fault == CANCEL_INITIAL)
     g_cancellable_cancel (cancellable);
@@ -739,7 +762,9 @@ main (int argc, char **argv)
       return 0;
     }
   g_assert_true (argc == 3 || argc == 4);
-  gboolean phases = strcmp (argv[1], "version-phases") == 0 || strcmp (argv[1], "pov-counters") == 0;
+  gboolean phases = strcmp (argv[1], "version-phases") == 0 ||
+                    strcmp (argv[1], "pov-counters") == 0 ||
+                    strcmp (argv[1], "ack-flags") == 0;
   g_assert_true (phases || strcmp (argv[1], "default") == 0);
   if (argc == 4)
     g_assert_cmpstr (argv[3], ==, "--fail-d5");

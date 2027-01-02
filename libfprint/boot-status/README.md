@@ -1,16 +1,39 @@
 # 观察 MateBook X Pro MRGF-XX 冷启动时的指纹读头状态
 
-**四次冷启动的首次硬复位前，可用帧数依次为 3、3、0、0。** 复位后四次均为 `pov_valid=0 available=0`。第一次靠第二次触摸登录，第二次复位前的版本查询返回 `invalid`。后两次首读已是零帧，驱动跳过了复位前版本查询。最近一次原请求已取消，登录发生在另一个会话。按一次电源键登录仍待验证。[v3 实测时序](report.md#v3-冷启动实测) · [首次零帧](report.md#首次硬复位前读到零帧) · [独立复测及显示切换](report.md#零帧后独立复测实测)
+**五次冷启动的首次硬复位前，可用帧数依次为 3、3、0、0、3，复位后均为 0。** 第五次运行 72 计数包时，读头报告 3 帧可用。版本查询在确认包的标志检查处退出。驱动随后等待实时触摸，原登录请求被取消。单按电源键完成指纹登录仍待实机验证。[第五次冷启动实测](report.md#计数版冷启动实测) · [此前的 v3 实测](report.md#v3-冷启动实测) · [零帧复测](report.md#零帧后独立复测实测)
 
 实验要判断读头在一次**成功的版本查询之后、硬复位之前**是否仍报告开机采集可用。现有实机记录还缺少这个观察点。实验默认关闭，只接收状态、版本确认和版本应答。指纹图像仍由现有驱动在实时触摸后采集和比对。
 
-**查看这次结果无需再安装或关机。** 73 复测已占用时，重复安装或关机不会再运行相同实验。已有新计数包的用户可以直接读取当前日志。把末尾的 `0` 换成 `-1` 可查看上一轮。这条命令使用普通账户的日志读取权限，不访问读头或私有回执。
+已有 72 计数包的用户可以直接读取这次结果。末尾的 `0` 表示当前启动，`-1` 表示上一次。按已占用回执定位的命令见[计数包说明](#可选的一次开机采集计数诊断)。
 
 ```bash
 /usr/bin/python3 -I -S -B "$HOME/.local/share/mrgf-fp-trials/mrgf-pov-counters.pyz" report --boot 0
 ```
 
 需要对照历史条件时，可查看[首次零帧后的复测](#零帧后复测一次)、[细分诊断](#启用一次细分诊断)和[各类读数的含义](#判读版本查询前后的状态)。
+
+## 观察版本确认包的标志字节
+
+72 的 `check=ack-flags` 表明确认包已经通过长度、校验和、命令字和回显检查。它只记录了标志与预期的 `0x07` 不同。独立的 71 包遇到相同条件时，将实际字节写在这条检查记录的 `observed` 字段，随后仍以 `version=ack-invalid` 结束探测。若首次状态就是零帧，驱动照常跳过版本查询，本次就没有标志可读。两种结果都与指纹身份判定分开。[实测时间线](report.md#计数版冷启动实测) · [版本查询](before-reset.h)
+
+保留本机已完成的 72、73、74 实验。71 使用自己的库、服务配置和一次性回执。安装器核对旧回执与已加载的配置后，在当前启动登记下一次实验。
+
+```bash
+pkg="$HOME/.local/share/mrgf-fp-trials/mrgf-ack-flags.pyz"
+sudo -- /usr/bin/python3 -I -S -B "$pkg" install
+```
+
+看到 **已就绪** 后，在显示的七天期限内正常关机，等机器完全关闭。用已登记手指按一次电源键，松开后保持读头无接触。等登录界面的自动请求结束，再用平常的方式进入桌面。若有第二次触摸，解读时请注明。下面的命令按 71 回执定位选中的那一次服务调用。
+
+```bash
+sudo -- /usr/bin/python3 -I -S -B /opt/mrgf-fp-ack-flags/report.py --selected-ack-flags
+```
+
+使用普通账户运行 `python3 -I -S -B "$pkg" report --boot 0` 可读当前启动的可见记录。报告时间线只列出 `check=ack-flags`，在同一进程和服务调用中核实完整的前后状态与失败顺序后，才在结论中显示实际字节。再次打开终端时需先按上文设置 `pkg`。
+
+需要查看就绪或占用状态时运行 `sudo -- /usr/bin/python3 -I -S -B "$pkg" status`。要在实验前或实验后撤下 71 的服务配置，运行 `sudo -- /usr/bin/python3 -I -S -B "$pkg" disable`。已经使用的名额保留原回执。
+
+安装当次启动、普通重启、关机记录不明、开机已满 90 秒或总线已使用时均跳过。71 只选择首次符合条件的调用。若状态锁暂时被占用，脚本保留名额。写入回执后，即使发布环境失败，后续调用也会回到常规驱动。[71 服务配置](trial/71-mrgf-fp-ack-flags.conf) · [选择条件](trial/select.sh) · [离线验证](report.md#确认包标志的独立验证)
 
 ## 可选的一次开机采集计数诊断
 
@@ -107,29 +130,32 @@ bash libfprint/boot-status/build.sh "$work/build"
 
 [构建脚本](build.sh) 校验两份固定版本的源码，应用项目补丁和[观察补丁](observe.patch)，在 `$work/build` 下生成 `libfprint-2.so.2`。脚本不安装库或访问读头。离线重建可将 `FP_ARCHIVES` 设为存放上次构建的 `exact.tar.gz` 和 `source.tar.gz` 的目录绝对路径。
 
-构建还会用合成数据检查[开机候选帧](report.md#开机候选帧的离线验证)的长度、类型、校验、解码方向和原 Chicago 比对路径。该测试独立编译，三种诊断库均不请求开机图像。要在上一步的构建目录中单独复跑六组测试，执行以下命令。输出应从 `ok 1 /pov/boundaries` 到 `ok 6 /pov/driver-path`。
+构建还会用合成数据检查开机候选帧的长度、类型、校验、解码方向和原 Chicago 比对路径。该测试独立编译。要在上一步的构建目录中单独复跑六组测试，执行以下命令。输出应从 `ok 1 /pov/boundaries` 到 `ok 6 /pov/driver-path`。[候选帧验证结果](report.md#开机候选帧的离线验证)
 
 ```bash
 python3 -I -S -B libfprint/boot-status/test-pov-frame.py \
     "$work/build/src/libfprint/drivers/gdix51c0" "$work/build"
 ```
 
-在同一个 shell 可按需生成细分诊断库或带额外计数的细分诊断库。三种构建执行相同的设备读写，使用相同的等待预算和校验条件。各安装包按独立的固定摘要校验相应的库。
+在同一个 shell 可按需构建独立的诊断版本。这些构建使用相同的设备读写、等待预算和协议校验条件。各安装包按独立的固定摘要核对库。
 
 ```bash
 bash libfprint/boot-status/build.sh --version-phases "$work/version-phases"
 bash libfprint/boot-status/build.sh --pov-counters "$work/pov-counters"
+bash libfprint/boot-status/build.sh --ack-flags "$work/ack-flags"
 ```
 
 `--pov-counters` 只在已通过校验的 22 字节 v4 状态行末追加六个数值，不追加查询。按[公开解析器的字段布局](https://github.com/lexakimov/goodix51c0_spi-reversing/blob/6fbad93d56bce76a84acd630e49eec4cabe11f50/parse_mcu_state.py#L11-L55)，`procedure` 是开机采集流程值，`touch_accident` 取疑似意外触摸计数的低七位，`up_stop` 和 `down_stop` 是系统启动和关机相关的停止计数，`sensor_timeout` 和 `master_timeout` 是传感器数据中断和主机通信相关的超时计数。本机各值何时累加、清零或跨复位保留仍待实测。旧日志没有这些值。任何一个值都不足以确认采集时间、样本来源或身份。
 
-如需自行生成 72 包，在上面的计数构建完成后执行。已有同名文件时制包器会停止。
+自行制包时，按需要在相应构建完成后运行对应的命令。已有同名文件时制包器会停止。
 
 ```bash
 umask 077
 mkdir -p -- "$HOME/.local/share/mrgf-fp-trials"
 python3 -I -S -B libfprint/boot-status/trial/trial.py pack --pov-counters \
     "$work/pov-counters/libfprint-2.so.2" "$HOME/.local/share/mrgf-fp-trials/mrgf-pov-counters.pyz"
+python3 -I -S -B libfprint/boot-status/trial/trial.py pack --ack-flags \
+    "$work/ack-flags/libfprint-2.so.2" "$HOME/.local/share/mrgf-fp-trials/mrgf-ack-flags.pyz"
 ```
 
 构建会运行[状态解析测试](test-boot-status.c)、[复位前查询测试](test-before-reset.c)、[执行真实启动探测函数的模拟总线测试](test-version-probe.py)、[模拟日志测试](test-report.py)、[单次选择测试](trial/test-select.py)、[安装和撤销测试](trial/test-manage.py)及 Meson 的 `unit-tests`、`data` 套件。模拟总线除合成报文外，还使用公开记录中的版本确认和回复样例。日志测试只需 Python 3.10 及以上版本，可以单独运行。[公开报文样例](https://github.com/lexakimov/goodix51c0_spi-reversing/blob/6fbad93d56bce76a84acd630e49eec4cabe11f50/PROTOCOL.md#L248-L291)
@@ -222,6 +248,7 @@ sudo /usr/bin/python3 -I -S -B "$HOME/.local/share/mrgf-fp-trials/mrgf-v3.pyz" d
 | --- | --- |
 | `pre` 有效且可用数大于零，`version=ok`，`after-version` 仍有效且有可用帧 | 状态跨过了一次完整的正常通信。下一处需要验证的是标准会话就绪之后，读头是否仍报告有效并能递交带开机标记的帧。 |
 | `pre` 有效且有可用帧，`version=ok`，`after-version` 已无可用帧或有效位清零 | 状态在硬复位之前已经发生变化。这个区间包含前一次查询、版本往返、再次查询和时间流逝，具体原因仍待区分。 |
+| `pre` 有效且有可用帧，`check=ack-flags`，`version=ack-invalid` | 版本确认包标志与 `07` 不符。驱动未读版本回复，也没有复位前的第二次状态读数。[计数版实测](report.md#计数版冷启动实测) |
 | `pre` 有效且有可用帧，`version=invalid`，接着出现 `before-reset`、`state=v4` | 版本查询失败，缺少复位前的第二次读数。报告可单列常规初始化时的 `state`。[较早的 v3 实测](report.md#v3-冷启动实测) |
 | `pre=v4` 有效位为 0 或可用数为 0，随后依次出现 `before-reset` 和可解析的 `state=v4` | 驱动跳过复位前版本查询。报告分别列出复位前和常规初始化时的有效位与可用帧数。 |
 | 其余情况，包括读状态出错、版本查询超时或复查失败 | 此次没有完整的复位前对照，报告保留未知结论。 |
@@ -283,7 +310,7 @@ python3 -I -S -B libfprint/boot-status/report.py --boot -1
 | `ack-checksum` / `reply-checksum` | 内层声明长度符合要求，严格包校验和未通过。 |
 | `ack-command` / `reply-command` | 确认包命令字应为 `B0`，版本回复命令字应为 `A8`。 |
 | `ack-echo` | 确认包的回显与本次版本请求的命令字不符。 |
-| `ack-flags` | 确认包标志与探测要求的 `07` 不符。 |
+| `ack-flags` | 确认包标志与探测要求的 `07` 不符。旧版只知道该项失败。71 在同一记录的 `observed` 字段附上实际字节。 |
 
 一份包若有多项差异，只报告按表中顺序最先失败的一项。`irq-low` 表示两包之间一次 GPIO 采样读到低电平，物理短读仍记 `io`。两者都没有包字段 `check`。版本字符串的家族、数字或结尾不符仍归入 `unsupported`。
 

@@ -33,6 +33,16 @@ CHECK = "mrgf-boot-v3 check="
 VERSION = "mrgf-boot-v3 version="
 VERSION3 = VERSION + "ok"
 AFTER3 = f"mrgf-boot-v3 after-version=v4 pov_valid=1 available=2 {FIELDS}"
+ACK_FLAGS = CHECK + "ack-flags"
+ACK_INVALID = VERSION + "ack-invalid"
+# The 72 boot recorded the failed check and both complete sets of counters.
+PRE72 = (
+    PRE3.replace("captures=0", "captures=1")
+    + " procedure=182 touch_accident=0 up_stop=1 down_stop=1 sensor_timeout=0 master_timeout=0"
+)
+POST72 = POST + " procedure=0 touch_accident=0 up_stop=0 down_stop=0 sensor_timeout=0 master_timeout=0"
+MEASURED_CHECK = ACK_FLAGS + " observed=0xa5"
+ACK_SEQUENCE = (PRE72, MEASURED_CHECK, ACK_INVALID, RESET, POST72)
 FAILED_EXCHANGE = (
     PRE3.replace("captures=0", "captures=2"),
     "mrgf-boot-v3 version=invalid",
@@ -591,6 +601,7 @@ class ReceiptReport(unittest.TestCase):
         self.phases_slot = Path(tmp.name) / "phases/slot/used"
         self.retry_slot = Path(tmp.name) / "retry/slot/used"
         self.counters_slot = Path(tmp.name) / "counters/slot/used"
+        self.ack_flags_slot = Path(tmp.name) / "ack-flags/slot/used"
         self.boot = self.slot / "boot"
         self.invocation = self.slot / "invocation"
         receipt = patch.dict(
@@ -599,6 +610,7 @@ class ReceiptReport(unittest.TestCase):
             PHASES_SLOT=self.phases_slot,
             RETRY_SLOT=self.retry_slot,
             COUNTERS_SLOT=self.counters_slot,
+            ACK_FLAGS_SLOT=self.ack_flags_slot,
         )
         receipt.start()
         self.addCleanup(receipt.stop)
@@ -930,6 +942,8 @@ class SelectedReport(ReceiptReport):
             ("--selected-retry", "--boot", "0"),
             ("--selected-counters", "--selected-retry"),
             ("--selected-counters", "--boot", "0"),
+            ("--selected-ack-flags", "--selected-counters"),
+            ("--selected-ack-flags", "--boot", "0"),
         ):
             with (
                 self.subTest(args=args),
@@ -1163,6 +1177,182 @@ class CountersReport(ReceiptReport):
             rows = selected_rows(PRE3 + COUNTERS, *version, RESET, POST + COUNTERS)
             self.run.side_effect = [journal_result(), journal_result(rows)]
             self.assertIn(expected, self.cli("--selected-counters"))
+
+
+class AckFlagsReport(ReceiptReport):
+    def replay(self, rows, *args):
+        self.run.side_effect = [journal_result(), journal_result(rows)]
+        return self.cli(*args)
+
+    def assert_no_observed_byte(self, output):
+        self.assertNotIn("observed=", output)
+        self.assertNotIn("observed ACK flags were", output)
+        self.assertNotIn("0xa5", output)
+        self.assertNotIn("PRIVATE", output)
+
+    def test_independent_receipt_and_confirmed_byte_in_timestamp_order(self):
+        self.assertEqual(script["ACK_FLAGS_SLOT"], "/var/lib/mrgf-fp-ack-flags/slot/used")
+        self.write_receipt(self.counters_slot)
+        self.assertIn("No ACK flags trial boot selected", self.cli("--selected-ack-flags"))
+        self.run.assert_not_called()
+        self.write_receipt(self.ack_flags_slot)
+        rows = selected_rows(*ACK_SEQUENCE, WAIT, CONTACT)
+        foreign = selected_rows(ACK_FLAGS + " observed=0x01", invocation="b" * 32)
+        output = self.replay([rows[0], *foreign, *rows[1:]], "--selected-ack-flags")
+        query = self.run.call_args.args[0]
+        self.assertIn(f"--boot={BOOT_ID}", query)
+        self.assertIn(f"_SYSTEMD_INVOCATION_ID={INVOCATION}", query)
+        pattern = next(
+            arg.removeprefix("--grep=") for arg in query if arg.startswith("--grep=")
+        )
+        self.assertRegex("mrgf-boot-v4 future=PRIVATE", pattern)
+        for text in (BOOT_ID, INVOCATION, "0x01"):
+            self.assertNotIn(text, output)
+        for text in (output, self.replay(rows, "--boot", "0")):
+            self.assertIn("The observed ACK flags were 0xa5 (expected 0x07).", text)
+            self.assertEqual(text.count("0xa5"), 1)
+            self.assertNotIn("observed=", text)
+            self.assertIn("Post-reset state  pov_valid=0  available=0", text)
+            self.assertIn("Pre-reset version exchange comparison unknown.", text)
+            order = (PRE72, ACK_FLAGS, ACK_INVALID, RESET, POST72)
+            indices = [text.index(marker) for marker in order]
+            self.assertEqual(indices, sorted(indices))
+            self.assertNotIn("->", text)
+
+    def test_current_72_record_keeps_its_original_diagnosis(self):
+        self.write_receipt(self.counters_slot)
+        self.write_receipt(self.ack_flags_slot)
+        rows = selected_rows(PRE72, ACK_FLAGS, ACK_INVALID, RESET, POST72, WAIT)
+        for args in (("--boot", "0"), ("--selected-counters",), ("--selected-ack-flags",)):
+            with self.subTest(args=args):
+                output = self.replay(rows, *args)
+                for marker in (PRE72, ACK_FLAGS, ACK_INVALID, POST72):
+                    self.assertIn(marker, output)
+                self.assertIn(
+                    "Version query failed. The ACK flags differed from the expected value.", output
+                )
+                self.assertIn("Post-reset state  pov_valid=0  available=0", output)
+                self.assert_no_observed_byte(output)
+
+    def test_old_receipts_do_not_accept_an_observed_byte(self):
+        for slot, flag, before, after in (
+            (self.slot, "--selected", PRE3, POST),
+            (self.phases_slot, "--selected-phases", PRE3, POST),
+            (self.retry_slot, "--selected-retry", PRE3, POST),
+            (self.counters_slot, "--selected-counters", PRE72, POST72),
+        ):
+            with self.subTest(flag=flag):
+                self.write_receipt(slot)
+                rows = selected_rows(before, MEASURED_CHECK, ACK_INVALID, RESET, after)
+                output = self.replay(rows, flag)
+                self.assert_no_observed_byte(output)
+                self.assertIn("comparison unknown", output)
+                self.assertNotIn("Version query failed.", output)
+
+    def test_exact_byte_whitelist(self):
+        for value in range(256):
+            with self.subTest(value=value):
+                byte = f"0x{value:02x}"
+                check = ACK_FLAGS + " observed=" + byte
+                output = render(*selected_rows(PRE72, check, ACK_INVALID, RESET, POST72))
+                if value == 7:
+                    self.assert_no_observed_byte(output)
+                else:
+                    self.assertIn(ACK_FLAGS, output)
+                    self.assertEqual(output.count(byte), 1)
+                    self.assertIn(f"The observed ACK flags were {byte} (expected 0x07).", output)
+        self.write_receipt(self.ack_flags_slot)
+        for invalid in (
+            "", "1", "a5", "0xa", "0x0a5", "0X01", "0xAf", "0x０１", "0x01\n",
+            "00x01", "0x03 PRIVATE", "0x01 observed=0x02", " 0x02",
+        ):
+            with self.subTest(invalid=invalid):
+                check = ACK_FLAGS + " observed=" + invalid
+                rows = selected_rows(PRE72, check, ACK_INVALID, RESET, POST72)
+                self.assert_no_observed_byte(self.replay(rows, "--selected-ack-flags"))
+        for check in (CHECK + "ack-echo observed=0xa5", CHECK + "observed=0xa5 ack-flags"):
+            rows = selected_rows(PRE72, check, ACK_INVALID, RESET, POST72)
+            self.assert_no_observed_byte(self.replay(rows, "--selected-ack-flags"))
+
+    def test_observed_check_requires_one_complete_eligible_exchange(self):
+        self.write_receipt(self.ack_flags_slot)
+        cases = []
+        for i, marker in enumerate(ACK_SEQUENCE):
+            before, after = ACK_SEQUENCE[:i], ACK_SEQUENCE[i + 1 :]
+            cases.extend([(*before, *after), (*before, marker, marker, *after)])
+        for pre, post in (
+            (EMPTY_PRE3 + COUNTERS, POST72),
+            (PRE72.replace("available=3", "available=0"), POST72),
+            (PRE72.replace("pov_valid=1", "pov_valid=0"), POST72),
+            (PRE3, POST), (PRE3, POST72), (PRE72, POST),
+            (PRE72.replace(" up_stop=1", ""), POST72),
+            (PRE72, POST72 + " extra=PRIVATE"),
+            (PRE72, "mrgf-boot-v1 state=interrupted"),
+        ):
+            cases.append((pre, MEASURED_CHECK, ACK_INVALID, RESET, post))
+        for reason in ("ok", "reply-invalid", "irq-low", "invalid"):
+            cases.append((PRE72, MEASURED_CHECK, VERSION + reason, RESET, POST72))
+        cases.extend([
+            (PRE72, ACK_INVALID, MEASURED_CHECK, RESET, POST72),
+            (PRE72, MEASURED_CHECK, ACK_INVALID, AFTER3 + COUNTERS, RESET, POST72),
+            (PRE72, MEASURED_CHECK, CHECK + "ack-echo", ACK_INVALID, RESET, POST72),
+            (*ACK_SEQUENCE, CONTACT, WAIT),
+        ])
+        for i in range(len(ACK_SEQUENCE) + 1):
+            for unknown in ("mrgf-boot-v3 unexpected=PRIVATE", "mrgf-boot-v4 future=PRIVATE", [255]):
+                cases.append((*ACK_SEQUENCE[:i], unknown, *ACK_SEQUENCE[i:]))
+        for messages in cases:
+            with self.subTest(messages=messages):
+                rows = selected_rows(*messages)
+                self.assert_no_observed_byte(self.replay(rows, "--selected-ack-flags"))
+                self.assert_no_observed_byte(self.replay(rows, "--boot", "0"))
+
+    def test_observed_check_requires_its_own_process_and_invocation(self):
+        self.write_receipt(self.ack_flags_slot)
+        for index in range(len(ACK_SEQUENCE)):
+            for changes in (
+                {"_BOOT_ID": "b" * 32}, {"_PID": "122"}, {"_PID": None},
+                {"_SYSTEMD_INVOCATION_ID": "b" * 32}, {"_SYSTEMD_INVOCATION_ID": None},
+                {"_EXE": "/tmp/fprintd"}, {"_SYSTEMD_UNIT": "other.service"},
+                {"__MONOTONIC_TIMESTAMP": "6" if index == 0 else "0"},
+                {"__MONOTONIC_TIMESTAMP": "120000001"},
+            ):
+                with self.subTest(index=index, changes=changes):
+                    rows = selected_rows(*ACK_SEQUENCE)
+                    rows[index].update(changes)
+                    self.assert_no_observed_byte(self.replay(rows, "--selected-ack-flags"))
+                    self.assert_no_observed_byte(self.replay(rows, "--boot", "0"))
+
+    def test_other_complete_71_outcomes_keep_their_meaning(self):
+        self.write_receipt(self.ack_flags_slot)
+        for messages, expected in (
+            ((EMPTY_PRE3 + COUNTERS, RESET, POST72), "Pre-reset version query skipped."),
+            ((PRE72, VERSION3, AFTER3 + COUNTERS, RESET, POST72), "available=3->2"),
+            ((PRE72, CHECK + "ack-echo", ACK_INVALID, RESET, POST72), "did not echo"),
+            ((PRE72, VERSION + "irq-low", RESET, POST72), "IRQ was sampled low"),
+        ):
+            with self.subTest(messages=messages):
+                output = self.replay(selected_rows(*messages), "--selected-ack-flags")
+                self.assertIn(expected, output)
+                self.assert_no_observed_byte(output)
+
+    def test_truncated_or_conflicting_version_ok_stays_unknown(self):
+        self.write_receipt(self.ack_flags_slot)
+        for messages in (
+            (PRE72, VERSION3),
+            (PRE72, VERSION3, AFTER3 + COUNTERS),
+            (PRE72, MEASURED_CHECK, VERSION3),
+            (PRE72, MEASURED_CHECK, VERSION3, RESET),
+            (PRE72, MEASURED_CHECK, VERSION3 + " PRIVATE", RESET, POST72),
+            (PRE72, MEASURED_CHECK, VERSION3, AFTER3 + COUNTERS, RESET, POST72),
+        ):
+            with self.subTest(messages=messages):
+                rows = selected_rows(*messages)
+                for args in (("--boot", "0"), ("--selected-ack-flags",)):
+                    output = self.replay(rows, *args)
+                    self.assertIn("comparison unknown", output)
+                    self.assert_no_observed_byte(output)
+                    self.assertNotIn("->", output)
 
 
 class PhasesReport(ReceiptReport):

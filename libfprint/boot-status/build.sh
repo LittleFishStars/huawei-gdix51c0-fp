@@ -10,9 +10,10 @@ diagnostic_flags=''
 case ${1-} in
     --version-phases) diagnostic_flags=' -DMRGF_VERSION_PHASES'; shift ;;
     --pov-counters) diagnostic_flags=' -DMRGF_VERSION_PHASES -DMRGF_POV_COUNTERS'; shift ;;
+    --ack-flags) diagnostic_flags=' -DMRGF_VERSION_PHASES -DMRGF_POV_COUNTERS -DMRGF_ACK_FLAGS'; shift ;;
 esac
 if (( $# != 1 )) || [[ $1 == -* ]]; then
-    printf 'Usage: %s [--version-phases|--pov-counters] <fresh-dir>\n' "$0" >&2
+    printf 'Usage: %s [--version-phases|--pov-counters|--ack-flags] <fresh-dir>\n' "$0" >&2
     exit 2
 fi
 [[ $EUID != 0 && ! -e $1 && ! -L $1 ]]

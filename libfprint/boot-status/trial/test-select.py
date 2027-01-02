@@ -54,6 +54,9 @@ class Selection(unittest.TestCase):
         self.phase_base = self.root / "phase-base"
         self.retry_state = self.root / "retry-state"
         self.retry_run = self.root / "retry-run"
+        self.counters_state = self.root / "counters-state"
+        self.counters_run = self.root / "counters-run"
+        self.counters_base = self.root / "counters-base"
         self.bin = self.root / "bin"
         for path in (
             self.base,
@@ -111,6 +114,8 @@ class Selection(unittest.TestCase):
             "/run/mrgf-fp-version-phases": self.phase_run,
             "/var/lib/mrgf-fp-retry-empty": self.retry_state,
             "/run/mrgf-fp-retry-empty": self.retry_run,
+            "/var/lib/mrgf-fp-pov-counters": self.counters_state,
+            "/run/mrgf-fp-pov-counters": self.counters_run,
             "/etc/systemd/system/fprintd.service.d/75-mrgf-fp-version.conf": self.v3_drop,
             "/run/mrgf-fp-status/trial.env": self.old,
             "/proc/sys/kernel/random/boot_id": self.boot,
@@ -184,7 +189,7 @@ class Selection(unittest.TestCase):
         return result.stdout
 
     def skipped(self, invocation=INVOCATION):
-        self.select(invocation)
+        self.assertEqual(self.select(invocation), b"")
         self.assertFalse(os.path.lexists(self.used))
         self.assertFalse(os.path.lexists(self.entry))
 
@@ -192,9 +197,9 @@ class Selection(unittest.TestCase):
         self.assertTrue(self.used.is_dir())
         self.assertFalse(os.path.lexists(self.entry))
         calls = self.args.read_bytes()
-        self.select("0" * 32)
+        self.assertEqual(self.select("0" * 32), b"")
         self.boot.write_text(NEXT + "\n")
-        self.select("1" * 32)
+        self.assertEqual(self.select("1" * 32), b"")
         self.assertEqual(self.args.read_bytes(), calls)
         self.assertFalse(os.path.lexists(self.entry))
 
@@ -746,45 +751,48 @@ class RetrySelection(PhaseSelection):
 
 class CountersSelection(PhaseSelection):
     arguments = ("--pov-counters",)
+    published = b"mrgf-fp-pov-counters environment published\n"
+
+    def predecessors(self):
+        return (
+            (self.retry_state, self.retry_run, INITIAL, "f" * 32),
+            (self.phase_state, self.phase_run, INITIAL.replace("1", "4"), "e" * 32),
+        )
 
     def setUp(self):
         super().setUp()
         self.armed.chmod(0o600)
         self.phase_used = self.phase_state / "slot/used"
         self.retry_used = self.retry_state / "slot/used"
-        for used, runtime, saved, boot, invocation in (
-            (self.retry_used, self.retry_run, self.state, INITIAL, "f" * 32),
-            (
-                self.phase_used,
-                self.phase_run,
-                self.retry_state,
-                INITIAL.replace("1", "4"),
-                "e" * 32,
-            ),
-        ):
-            for directory in (used.parent.parent, used.parent, used, runtime):
+        self.sources = []
+        saved = self.state
+        for state, runtime, boot, invocation in self.predecessors():
+            used = state / "slot/used"
+            for directory in (state, used.parent, used, runtime):
                 directory.mkdir(mode=0o700)
             for field, value in (("boot", boot), ("invocation", invocation)):
                 self.record(used / field, value)
                 self.record(saved / f"source-{field}", value)
+            self.sources.append((used, runtime, saved))
+            saved = state
 
-    def test_counters_use_own_library_and_predecessors_stay_spent(self):
+    def test_profile_uses_own_library_and_predecessors_stay_spent(self):
         paths = [
-            p for used in (self.phase_used, self.retry_used) for p in used.iterdir()
+            path
+            for used, _, saved in self.sources
+            for field in ("boot", "invocation")
+            for path in (used / field, saved / f"source-{field}")
         ]
         before = {p: p.read_bytes() for p in paths}
         self.assertFalse(self.phase_base.exists())
-        self.assertEqual(self.select(), b"mrgf-fp-pov-counters environment published\n")
+        self.assertEqual(self.select(), self.published)
         self.assertEqual(self.entry.readlink(), self.env)
         self.entry.unlink()
         self.spent()
         self.assertEqual(before, {p: p.read_bytes() for p in paths})
 
-    def test_both_prior_receipts_must_still_match(self):
-        for used, runtime, saved in (
-            (self.phase_used, self.phase_run, self.retry_state),
-            (self.retry_used, self.retry_run, self.state),
-        ):
+    def test_all_prior_receipts_must_still_match(self):
+        for used, runtime, saved in self.sources:
             parent = used.parent.parent
             fd = os.open(parent, os.O_DIRECTORY)
             try:
@@ -821,6 +829,97 @@ class CountersSelection(PhaseSelection):
         (self.retry_run / "trial.env").unlink()
         self.journal_reply()
         executable(self.bin / "sync", f"touch {shell(self.phase_state / 'disabled')}")
+        self.assertEqual(self.select(), b"")
+        self.spent()
+
+
+class AckFlagsSelection(CountersSelection):
+    arguments = ("--ack-flags",)
+    published = b"mrgf-fp-ack-flags environment published\n"
+
+    def predecessors(self):
+        return (
+            (self.counters_state, self.counters_run, INITIAL.replace("1", "6"), "c" * 32),
+            *super().predecessors(),
+        )
+
+    def setUp(self):
+        super().setUp()
+        self.counters_used = self.counters_state / "slot/used"
+
+    def test_distinct_prior_boots_and_invocations_even_when_copies_match(self):
+        for i, (used, _, saved) in enumerate(self.sources):
+            for field in ("boot", "invocation"):
+                record, copy = used / field, saved / f"source-{field}"
+                original = record.read_bytes()
+                for other, _, _ in self.sources[i + 1 :]:
+                    with self.subTest(record=record, other=other):
+                        duplicate = (other / field).read_bytes()
+                        record.write_bytes(duplicate)
+                        copy.write_bytes(duplicate)
+                        self.skipped()
+                        record.write_bytes(original)
+                        copy.write_bytes(original)
+            self.skipped((used / "invocation").read_text().strip().upper())
+            self.boot.write_bytes((used / "boot").read_bytes())
+            self.skipped()
+            self.boot.write_text(BOOT + "\n")
+        self.assertFalse(self.args.exists())
+        self.assertEqual(self.select(), self.published)
+
+    def test_earlier_entries_block_without_consuming_or_clearing_them(self):
+        self.v3_claim()
+        self.v3_run.mkdir(mode=0o700)
+        entries = [self.old, self.v3_run / "trial.env"]
+        entries.extend(runtime / "trial.env" for _, runtime, _ in self.sources)
+        for entry in entries:
+            for target in (self.env, self.root / "missing"):
+                with self.subTest(entry=entry, target=target):
+                    entry.symlink_to(target)
+                    self.assertEqual(self.select(), b"")
+                    self.assertFalse(os.path.lexists(self.entry))
+                    self.assertFalse(os.path.lexists(self.used))
+                    self.assertEqual(entry.readlink(), target)
+                    entry.unlink()
+        self.assertFalse(self.args.exists())
+        self.assertEqual(self.select(), self.published)
+
+    def test_recreated_service_directories_do_not_restore_spent_slot(self):
+        self.assertEqual(self.select(), self.published)
+        self.entry.unlink()
+        for directory in [self.entry.parent, *(run for _, run, _ in self.sources)]:
+            directory.rmdir()
+            directory.mkdir(mode=0o700)
+        self.spent()
+
+    def test_prior_runtime_directory_can_be_absent_but_not_redirected(self):
+        for directory in [self.old.parent, *(run for _, run, _ in self.sources)]:
+            directory.rmdir()
+            directory.symlink_to(self.entry.parent, target_is_directory=True)
+            self.skipped()
+            directory.unlink()
+        self.assertFalse(self.args.exists())
+        self.assertEqual(self.select(), self.published)
+
+    def test_replaced_predecessor_directory_during_journal_falls_back(self):
+        old, saved = self.counters_state, self.root / "original-counters-state"
+        self.journal_reply(
+            f"mv -- {shell(old)} {shell(saved)}\n"
+            f"cp -a -- {shell(saved)} {shell(old)}\necho poweroff.target"
+        )
+        self.skipped()
+        self.assertNotEqual(old.stat().st_ino, saved.stat().st_ino)
+
+    def test_predecessor_environment_appearing_after_reservation(self):
+        older = self.counters_run / "trial.env"
+        executable(self.bin / "sync", f"ln -sT -- {shell(self.env)} {shell(older)}")
+        self.assertEqual(self.select(), b"")
+        self.assertEqual(older.readlink(), self.env)
+        self.spent()
+
+    def test_source_receipt_changed_after_reservation_prevents_publication(self):
+        copy = self.counters_state / "source-invocation"
+        executable(self.bin / "sync", f"echo {'7' * 32} > {shell(copy)}")
         self.assertEqual(self.select(), b"")
         self.spent()
 

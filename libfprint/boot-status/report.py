@@ -15,6 +15,7 @@ SELECTED_SLOT = "/var/lib/mrgf-fp-version-trial/slot/used"
 PHASES_SLOT = "/var/lib/mrgf-fp-version-phases/slot/used"
 RETRY_SLOT = "/var/lib/mrgf-fp-retry-empty/slot/used"
 COUNTERS_SLOT = "/var/lib/mrgf-fp-pov-counters/slot/used"
+ACK_FLAGS_SLOT = "/var/lib/mrgf-fp-ack-flags/slot/used"
 BOOT_RECEIPT = rb"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\n"
 INVOCATION_RECEIPT = rb"[0-9a-f]{32}\n"
 NO_V3_READING = (
@@ -27,6 +28,7 @@ V3 = "mrgf-boot-v3 "
 BOOT_MARKERS = ("mrgf-boot-v1 ", "mrgf-boot-v2 ", V3)
 V3_PRE = V3 + "pre="
 CHECK = V3 + "check="
+ACK_FLAGS_BYTE = re.compile(CHECK + r"ack-flags observed=(0x(?!07)[0-9a-f]{2})")
 VERSION = V3 + "version="
 AFTER_VERSION = V3 + "after-version="
 RESET = "mrgf-boot-v1 stage=before-reset"
@@ -194,7 +196,7 @@ def from_driver(event):
     )
 
 
-def label(event, *, counters=False):
+def label(event, *, counters=False, ack_flags=False):
     text = event.get("MESSAGE")
     if not isinstance(text, str):
         return None
@@ -202,6 +204,8 @@ def label(event, *, counters=False):
         match = STATUS.fullmatch(text)
         if not match and counters:
             match = COUNTER_STATE.fullmatch(text)
+        if not match and ack_flags:
+            match = ACK_FLAGS_BYTE.fullmatch(text)
         return match.group() if match else None
     exe = event.get("_EXE")
     if text == GREETER_CANCEL and exe in (
@@ -327,7 +331,7 @@ def require_empty_phases_boot(*, journal_files=()):
     return receipt
 
 
-def version_comparison(records, *, phases=False):
+def version_comparison(records, *, phases=False, allow_observed=False):
     unknown = "Pre-reset version exchange comparison unknown."
     if phases and any(row.tag == VERSION + "invalid" for row in records):
         return (
@@ -353,10 +357,15 @@ def version_comparison(records, *, phases=False):
         return unknown
     detail = None
     if version.tag.startswith(CHECK):
-        name = version.tag.removeprefix(CHECK)
+        check = version.tag
         version, *following = following
-        checks = VERSION_CHECKS.get(version.tag.removeprefix(VERSION), {})
-        detail = checks.get(name)
+        if allow_observed and (observed := ACK_FLAGS_BYTE.fullmatch(check)):
+            if version.tag != VERSION + "ack-invalid":
+                return unknown
+            detail = f"The observed ACK flags were {observed[1]} (expected 0x07)."
+        else:
+            checks = VERSION_CHECKS.get(version.tag.removeprefix(VERSION), {})
+            detail = checks.get(check.removeprefix(CHECK))
         if detail is None:
             return unknown
     if INVALID_VERSION.fullmatch(version.tag):
@@ -396,10 +405,10 @@ def version_comparison(records, *, phases=False):
     )
 
 
-def comparison(records, *, selected=False, phases=False):
+def comparison(records, *, selected=False, phases=False, allow_observed=False):
     """Pair exactly one early sequence from this boot, never across a restart."""
     if any(row.tag.startswith(V3) for row in records):
-        return version_comparison(records, phases=phases)
+        return version_comparison(records, phases=phases, allow_observed=allow_observed)
     if selected:
         return NO_V3_READING
     unknown = "Pre/post comparison unknown."
@@ -456,7 +465,8 @@ def first_read_timing(startups, records, driver_boot):
 
 def report(boot, *, invocation=None, trial=None):
     selected = trial is not None
-    counters = selected and trial.slot == COUNTERS_SLOT
+    counters = selected and trial.slot in (COUNTERS_SLOT, ACK_FLAGS_SLOT)
+    ack_flags = not selected or trial.slot == ACK_FLAGS_SLOT
     phases = selected and trial.slot != SELECTED_SLOT
     title = f"Boot {boot}"
     driver_filters = ()
@@ -481,9 +491,11 @@ def report(boot, *, invocation=None, trial=None):
     startups = []
     driver_boot = None
     state_formats = set()
+    unknown_marker = False
+    marker_filter = "^mrgf-boot-" if ack_flags else "mrgf-boot-v[123] "
     for event in journal(
         boot,
-        "--grep=mrgf-boot-v[123] |startup fingerprint |presented first frame|"
+        f"--grep={marker_filter}|startup fingerprint |presented first frame|"
         "greetd reply to cancel_session: success|^Startup finished in ",
         "_SYSTEMD_UNIT=fprintd.service",
         *driver_filters,
@@ -515,14 +527,19 @@ def report(boot, *, invocation=None, trial=None):
         if not 0 <= stamp <= 120_000_000:
             continue
         # Old receipts and the 74 installation gate retain their original schema.
-        tag = label(event, counters=counters or not selected)
+        tag = label(event, counters=counters or not selected, ack_flags=ack_flags)
         if counters and driver and tag and "=v4 " in tag and " procedure=" not in tag:
             print("Expected a POV counters record. Result unknown.")
             return
         if tag is None:
             text = event.get("MESSAGE")
-            if not driver or not isinstance(text, str):
+            if not driver:
                 continue
+            if not isinstance(text, str):
+                unknown_marker = True
+                continue
+            if text.startswith("mrgf-boot-"):
+                unknown_marker = True
             phase = next(
                 (prefix for prefix in PROBE_PHASES if text.startswith(prefix)), None
             )
@@ -542,7 +559,9 @@ def report(boot, *, invocation=None, trial=None):
             tag = phase + "?"
         # Other phases still participate in the selected invocation's ordering checks.
         elif not selected or not driver or tag.startswith((V3, RESET, POST)):
-            print(f"{stamp / 1_000_000:8.3f}s  {tag}")
+            # Only the complete exchange below can attribute an observed byte.
+            visible = tag.partition(" observed=")[0]
+            print(f"{stamp / 1_000_000:8.3f}s  {visible}")
         if tag.startswith("mrgf-boot-"):
             if not records:
                 driver_boot = event.get("_BOOT_ID")
@@ -562,7 +581,13 @@ def report(boot, *, invocation=None, trial=None):
     if timing:
         print(timing)
     if selected or records:
-        print(comparison(records, selected=selected, phases=phases))
+        result = comparison(
+            records,
+            selected=selected,
+            phases=phases,
+            allow_observed=ack_flags and state_formats == {True} and not unknown_marker,
+        )
+        print(result)
     else:
         print("No early MCU status record visible. Result unknown.")
 
@@ -604,6 +629,7 @@ def main(argv=None):
         ("--selected-phases", PHASES_SLOT, "version-phases trial"),
         ("--selected-retry", RETRY_SLOT, "retry after empty state"),
         ("--selected-counters", COUNTERS_SLOT, "POV counters trial"),
+        ("--selected-ack-flags", ACK_FLAGS_SLOT, "ACK flags trial"),
     ):
         modes.add_argument(
             flag,

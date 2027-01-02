@@ -10,6 +10,7 @@ case $#:${1-} in
     1:--version-phases) name=mrgf-fp-version-phases ;;
     1:--retry-empty) name=mrgf-fp-retry-empty ;;
     1:--pov-counters) name=mrgf-fp-pov-counters ;;
+    1:--ack-flags) name=mrgf-fp-ack-flags ;;
     *) exit 0 ;;
 esac
 base=/opt/$name
@@ -69,11 +70,14 @@ phase_lock=
 retry_state=/var/lib/mrgf-fp-retry-empty
 retry_run=/run/mrgf-fp-retry-empty
 retry_lock=
+counters_state=/var/lib/mrgf-fp-pov-counters
+counters_run=/run/mrgf-fp-pov-counters
+counters_lock=
 
 # Check a prior reservation against the copy pinned by the next installer.
 # Keep read-only locks through the final recheck and publication.
 source_unchanged() {
-    local parent=$1 runtime=$2 saved=$3 used=$1/slot/used REPLY fd
+    local parent=$1 runtime=$2 saved=$3 used=$1/slot/used REPLY fd prior_boot prior_invocation
     local -n lock=$4
     private_dir "$parent" && absent "$parent/disabled" &&
         [[ ! -L $runtime ]] && absent "$runtime/trial.env" || return 1
@@ -84,11 +88,19 @@ source_unchanged() {
     fi
     [[ $parent -ef /dev/fd/$lock ]] &&
         private_dir "$parent/slot" && private_dir "$used" &&
-        read_record "$used/boot" 37 "$uuid" && [[ $REPLY != "$boot" ]] &&
-        read_record "$saved/source-boot" 37 "$uuid" && cmp -s -- "$used/boot" "$saved/source-boot" &&
-        read_record "$used/invocation" 33 '^[0-9a-f]{32}$' &&
-        read_record "$saved/source-invocation" 33 '^[0-9a-f]{32}$' &&
-        cmp -s -- "$used/invocation" "$saved/source-invocation"
+        read_record "$used/boot" 37 "$uuid" && [[ $REPLY != "$boot" ]] || return 1
+    prior_boot=$REPLY
+    read_record "$saved/source-boot" 37 "$uuid" && [[ $REPLY == "$prior_boot" ]] &&
+        read_record "$used/invocation" 33 '^[0-9a-f]{32}$' || return 1
+    prior_invocation=$REPLY
+    read_record "$saved/source-invocation" 33 '^[0-9a-f]{32}$' &&
+        [[ $REPLY == "$prior_invocation" ]] || return 1
+    if [[ $name == mrgf-fp-ack-flags ]]; then
+        # eligible() starts a fresh set on every pass through the chain.
+        [[ ! -v 'seen_ids[$prior_boot]' && ! -v 'seen_ids[$prior_invocation]' ]] || return 1
+        seen_ids[$prior_boot]=1
+        seen_ids[$prior_invocation]=1
+    fi
 }
 
 borrowed_library_ok() {
@@ -101,7 +113,8 @@ borrowed_library_ok() {
 
 available() {
     [[ ! -e disabled && ! -L disabled && -d $run && ! -L $run &&
-       ! -e $run/trial.env && ! -L $run/trial.env && ! -e $old_env && ! -L $old_env ]]
+       ! -e $run/trial.env && ! -L $run/trial.env && ! -e $old_env && ! -L $old_env &&
+       ( $name != mrgf-fp-ack-flags || ! -L ${old_env%/*} ) ]]
 }
 available || exit 0
 [[ -d $base && ! -L $base && -f $base/checksums && ! -L $base/checksums &&
@@ -115,19 +128,24 @@ IFS= read -r boot < /proc/sys/kernel/random/boot_id || exit 0
 [[ $initial =~ $uuid && $boot =~ $uuid && $boot != "$initial" && $deadline =~ ^[0-9]{10}$ ]] || exit 0
 IFS= read -r model < /sys/class/dmi/id/product_name || exit 0
 [[ $model == MRGF-XX ]] || exit 0
-if [[ $name == mrgf-fp-retry-empty || $name == mrgf-fp-pov-counters ]]; then
-    private_dir slot && private_dir "$run" && [[ -O armed && $(stat -c %a -- armed) == 600 ]] || exit 0
-fi
+case $name in
+    mrgf-fp-retry-empty|mrgf-fp-pov-counters|mrgf-fp-ack-flags)
+        private_dir slot && private_dir "$run" && [[ -O armed && $(stat -c %a -- armed) == 600 ]] || exit 0 ;;
+esac
 
 eligible() {
-    local now=$EPOCHSECONDS uptime messages
+    local now=$EPOCHSECONDS uptime messages child=.
+    local -A seen_ids=(["$boot"]=1 ["${INVOCATION_ID,,}"]=1)
     available || return 1
     case $name in
-        mrgf-fp-retry-empty)
-            source_unchanged "$phase_state" "$phase_run" . phase_lock || return 1 ;;
+        mrgf-fp-ack-flags)
+            source_unchanged "$counters_state" "$counters_run" "$child" counters_lock || return 1
+            child=$counters_state ;&
         mrgf-fp-pov-counters)
-            source_unchanged "$retry_state" "$retry_run" . retry_lock &&
-                source_unchanged "$phase_state" "$phase_run" "$retry_state" phase_lock || return 1 ;;
+            source_unchanged "$retry_state" "$retry_run" "$child" retry_lock || return 1
+            child=$retry_state ;&
+        mrgf-fp-retry-empty)
+            source_unchanged "$phase_state" "$phase_run" "$child" phase_lock || return 1 ;;
     esac
     (( 10#$deadline > now && 10#$deadline - now <= 7 * 86400 )) || return 1
     read -r uptime _ < /proc/uptime || return 1
@@ -175,6 +193,6 @@ sync -- slot/used/boot slot/used/invocation slot/used slot || exit 0
 [[ $name != mrgf-fp-retry-empty ]] || borrowed_library_ok || exit 0
 eligible || exit 0
 ln -sT -- "$base/library.env" "$run/trial.env" || exit 0
-if [[ $name == mrgf-fp-retry-empty || $name == mrgf-fp-pov-counters ]]; then
-    echo "$name environment published"
-fi
+case $name in
+    mrgf-fp-retry-empty|mrgf-fp-pov-counters|mrgf-fp-ack-flags) echo "$name environment published" ;;
+esac

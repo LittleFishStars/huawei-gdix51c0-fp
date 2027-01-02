@@ -61,6 +61,8 @@ def show(*profiles, merged=False):
             flag = " --retry-empty"
         elif profile is trial.COUNTERS:
             flag = " --pov-counters"
+        elif profile is trial.ACK_FLAGS:
+            flag = " --ack-flags"
         commands += [
             exec_value(f"/usr/bin/rm -f -- {profile.entry}"),
             exec_value(f"{TIMEOUT} {profile.base}/select.sh{flag}"),
@@ -770,18 +772,30 @@ class RetryManagement(unittest.TestCase):
 class CountersManagement(ManagedFixture):
     profile = trial.COUNTERS
     fixture = selector.CountersSelection
+    report_flag = "--selected-counters"
 
     def setUp(self):
         super().setUp()
         fs = self.fs
         self.enterContext(patch.object(trial, "LEGACY_ENTRY", fs.old))
-        self.older = (trial.RETRY, trial.PHASES, trial.V3)
+        self.enterContext(
+            patch.object(
+                trial, "verified_empty_boot", side_effect=AssertionError("old journal")
+            )
+        )
         fs.v3_claim(selector.INITIAL.replace("1", "5"))
-        for older, base, state, runtime in (
+        predecessors = (
             (trial.RETRY, fs.root / "retry-base", fs.retry_state, fs.retry_run),
             (trial.PHASES, fs.phase_base, fs.phase_state, fs.phase_run),
             (trial.V3, fs.v3_base, fs.v3_state, fs.v3_run),
-        ):
+        )
+        if self.profile is trial.ACK_FLAGS:
+            predecessors = (
+                (trial.COUNTERS, fs.counters_base, fs.counters_state, fs.counters_run),
+                *predecessors,
+            )
+        self.older = tuple(older for older, *_ in predecessors)
+        for older, base, state, runtime in predecessors:
             self.enterContext(
                 patch.multiple(
                     older,
@@ -814,11 +828,17 @@ class CountersManagement(ManagedFixture):
             for older in self.older
             for p in (
                 older.drop,
+                *older.state.glob("source-*"),
                 older.state / "slot/used/boot",
                 older.state / "slot/used/invocation",
             )
         }
         self.install()
+        for field in ("boot", "invocation"):
+            marker = fs.state / f"source-{field}"
+            predecessor = self.older[0].state / "slot/used" / field
+            self.assertEqual(marker.read_bytes(), saved[predecessor])
+            self.assertEqual(stat.S_IMODE(marker.stat().st_mode), 0o600)
         self.resolve.assert_called_with([self.profile.base, trial.NORMAL])
         self.assertIn("已就绪", self.status())
         first = fs.armed.read_bytes()
@@ -829,7 +849,7 @@ class CountersManagement(ManagedFixture):
         fs.boot.write_text(selector.BOOT + "\n")
         fs.select()
         self.assertEqual(fs.entry.readlink(), fs.env)
-        self.assertIn("--selected-counters", self.status())
+        self.assertIn(self.report_flag, self.status())
         fs.entry.unlink()
         fs.spent()
         self.disable()
@@ -918,6 +938,121 @@ class CountersManagement(ManagedFixture):
                 self.status()
 
 
+class AckFlagsManagement(CountersManagement):
+    profile = trial.ACK_FLAGS
+    fixture = selector.AckFlagsSelection
+    report_flag = "--selected-ack-flags"
+
+    def test_accepts_the_deployed_72_revision_and_preserves_its_files(self):
+        parent = trial.COUNTERS
+        original_drop = parent.base / parent.drop.name
+        installed = b"# earlier release\n" + original_drop.read_bytes()
+        parent.drop.write_bytes(installed)
+        with self.assertRaises(ValueError):
+            self.install()
+        self.assertFalse(self.fs.state.exists())
+        self.assertEqual(parent.drop.read_bytes(), installed)
+        original_drop.write_bytes(installed)
+        (parent.base / "select.sh").write_bytes(b"# earlier selector\n")
+        (parent.base / "report.py").write_bytes(b"# earlier report\n")
+        saved = {
+            p: (p.stat().st_ino, p.read_bytes())
+            for p in (*parent.base.iterdir(), parent.drop)
+        }
+        self.install()
+        self.assertIn("已就绪", self.status())
+        self.disable()
+        self.assertEqual(saved, {p: (p.stat().st_ino, p.read_bytes()) for p in saved})
+
+    def test_counters_receipt_is_distinct_and_still_links_to_retry(self):
+        fs = self.fs
+        for field in ("boot", "invocation"):
+            receipt = fs.counters_used / field
+            original = receipt.read_bytes()
+            for earlier in (fs.retry_used, fs.phase_used):
+                with self.subTest(field=field, earlier=earlier):
+                    receipt.write_bytes((earlier / field).read_bytes())
+                    with self.assertRaisesRegex(ValueError, "独立"):
+                        self.install()
+            receipt.write_bytes(original)
+        disabled = fs.counters_state / "disabled"
+        fs.record(disabled, "disabled")
+        with self.assertRaisesRegex(ValueError, "停用"):
+            self.install()
+        disabled.unlink()
+        self.assertFalse(fs.state.exists())
+        self.assertFalse(self.profile.drop.exists())
+        self.install()
+        for field in ("boot", "invocation"):
+            for marker, other in (
+                (fs.counters_state / f"source-{field}", fs.phase_used / field),
+                (fs.state / f"source-{field}", fs.retry_used / field),
+            ):
+                original = marker.read_bytes()
+                marker.write_bytes(other.read_bytes())
+                for action in (self.status, self.install):
+                    with self.assertRaises(ValueError):
+                        action()
+                self.assertEqual(marker.read_bytes(), other.read_bytes())
+                marker.write_bytes(original)
+
+    def test_checks_effective_72_before_writes_and_71_before_arming(self):
+        previous = self.view
+        for stale in (
+            show(trial.RETRY, trial.PHASES, trial.V3),
+            previous.replace(" --pov-counters ;", " ;"),
+            previous.replace("NeedDaemonReload=no", "NeedDaemonReload=yes"),
+        ):
+            self.view = stale
+            with self.assertRaises(ValueError):
+                self.install()
+            self.assertFalse(self.fs.state.exists())
+            self.assertFalse(self.fs.base.exists())
+            self.assertFalse(self.profile.drop.exists())
+        normal = show(self.profile, *self.older)
+        legacy = self.profile.drop.with_name("70-mrgf-fp-status.conf")
+        self.view = previous
+
+        def stale_after_reload(program, action, *args):
+            if action == "daemon-reload":
+                self.view = stale
+                return ""
+            return self.systemctl(program, action, *args)
+
+        self.run.side_effect = stale_after_reload
+        for stale in (
+            normal.replace(
+                f"{legacy} {self.profile.drop}", f"{self.profile.drop} {legacy}"
+            ),
+            show(trial.COUNTERS, self.profile, *self.older[1:]),
+            normal.replace(" --ack-flags ;", " ;"),
+            normal.replace(f"-{self.profile.state}/slot", ""),
+        ):
+            with self.assertRaises(ValueError):
+                self.install()
+            self.assertTrue(self.profile.drop.exists())
+            self.assertFalse(self.fs.armed.exists())
+        self.run.side_effect = self.systemctl
+        self.install()
+        self.assertIn("已就绪", self.status())
+
+    def test_terminal_outcomes_survive_missing_parent_evidence(self):
+        fs = self.fs
+        self.install()
+        fs.boot.write_text(selector.BOOT + "\n")
+        fs.select()
+        receipt = {p: p.read_bytes() for p in fs.used.iterdir()}
+        (fs.counters_used / "invocation").unlink()
+        self.install()
+        self.assertIn(self.report_flag, self.status())
+        self.disable()
+        self.install()
+        self.assertIn("已撤销", self.status())
+        self.assertFalse(self.profile.drop.exists())
+        self.assertFalse(os.path.lexists(fs.entry))
+        self.assertEqual(receipt, {p: p.read_bytes() for p in fs.used.iterdir()})
+
+
 class Bundles(unittest.TestCase):
     def test_boot_report_does_not_require_install_or_read_receipts(self):
         with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
@@ -963,7 +1098,7 @@ class Bundles(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             library = root / trial.LIB
-            for profile in (trial.V3, trial.PHASES, trial.COUNTERS):
+            for profile in (trial.V3, trial.PHASES, trial.COUNTERS, trial.ACK_FLAGS):
                 self.enterContext(
                     patch.object(
                         profile,
@@ -972,16 +1107,14 @@ class Bundles(unittest.TestCase):
                     )
                 )
             self.enterContext(redirect_stdout(io.StringIO()))
-            for profile, other in (
-                (trial.V3, trial.PHASES),
-                (trial.PHASES, trial.COUNTERS),
-                (trial.COUNTERS, trial.V3),
+            for profile, other, flag in (
+                (trial.V3, trial.PHASES, []),
+                (trial.PHASES, trial.COUNTERS, ["--version-phases"]),
+                (trial.COUNTERS, trial.ACK_FLAGS, ["--pov-counters"]),
+                (trial.ACK_FLAGS, trial.V3, ["--ack-flags"]),
             ):
                 # Give each archive the other profile's name, without a .pyz suffix.
                 output = root / other.name
-                flag = ["--version-phases"] if profile is trial.PHASES else []
-                if profile is trial.COUNTERS:
-                    flag = ["--pov-counters"]
                 args = [
                     str(HERE / "trial.py"),
                     "pack",

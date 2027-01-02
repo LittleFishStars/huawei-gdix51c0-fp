@@ -151,10 +151,13 @@ def main():
             *(f"-Wl,--wrap={name}" for name in wrappers),
             *pkg_config("--libs", "gio-2.0"),
         ]
+        phases = ("-DMRGF_VERSION_PHASES",)
+        counters = (*phases, "-DMRGF_POV_COUNTERS")
         for mode, defines in (
             ("default", ()),
-            ("version-phases", ("-DMRGF_VERSION_PHASES",)),
-            ("pov-counters", ("-DMRGF_VERSION_PHASES", "-DMRGF_POV_COUNTERS")),
+            ("version-phases", phases),
+            ("pov-counters", counters),
+            ("ack-flags", (*counters, "-DMRGF_ACK_FLAGS")),
         ):
             binary = directory / f"test-{mode}"
             subprocess.run(["cc", *defines, *compiler_args, "-o", binary], check=True)
