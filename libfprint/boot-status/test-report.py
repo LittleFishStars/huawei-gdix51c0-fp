@@ -602,6 +602,7 @@ class ReceiptReport(unittest.TestCase):
         self.retry_slot = Path(tmp.name) / "retry/slot/used"
         self.counters_slot = Path(tmp.name) / "counters/slot/used"
         self.ack_flags_slot = Path(tmp.name) / "ack-flags/slot/used"
+        self.ack_early_slot = Path(tmp.name) / "ack-early/slot/used"
         self.boot = self.slot / "boot"
         self.invocation = self.slot / "invocation"
         receipt = patch.dict(
@@ -611,6 +612,7 @@ class ReceiptReport(unittest.TestCase):
             RETRY_SLOT=self.retry_slot,
             COUNTERS_SLOT=self.counters_slot,
             ACK_FLAGS_SLOT=self.ack_flags_slot,
+            ACK_EARLY_SLOT=self.ack_early_slot,
         )
         receipt.start()
         self.addCleanup(receipt.stop)
@@ -944,6 +946,8 @@ class SelectedReport(ReceiptReport):
             ("--selected-counters", "--boot", "0"),
             ("--selected-ack-flags", "--selected-counters"),
             ("--selected-ack-flags", "--boot", "0"),
+            ("--selected-ack-early", "--selected-ack-flags"),
+            ("--selected-ack-early", "--boot", "0"),
         ):
             with (
                 self.subTest(args=args),
@@ -1190,6 +1194,53 @@ class AckFlagsReport(ReceiptReport):
         self.assertNotIn("0xa5", output)
         self.assertNotIn("PRIVATE", output)
 
+    def test_early_receipt_is_independent_and_uses_its_own_timing(self):
+        self.assertEqual(script["ACK_EARLY_SLOT"], "/var/lib/mrgf-fp-ack-early/slot/used")
+        self.write_receipt(self.ack_early_slot)
+        self.assertIn("No ACK flags trial boot selected", self.cli("--selected-ack-flags"))
+        self.run.assert_not_called()
+        old_boot = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        old_invocation = "b" * 32
+        self.write_receipt(self.ack_flags_slot, boot=old_boot, invocation=old_invocation)
+        foreign = selected_rows(
+            *ACK_SEQUENCE, boot=old_boot.replace("-", ""), invocation=old_invocation
+        )
+        rows = selected_rows(EMPTY_PRE3 + COUNTERS, RESET, POST72, WAIT)
+        for index, event in enumerate(rows):
+            event["__MONOTONIC_TIMESTAMP"] = str(2_000_000 + index)
+        output = self.replay([startup(), *foreign, *rows], "--selected-ack-early")
+        query = self.run.call_args.args[0]
+        self.assertIn(f"--boot={BOOT_ID}", query)
+        self.assertIn(f"_SYSTEMD_INVOCATION_ID={INVOCATION}", query)
+        self.assertIn("Selected boot (early ACK flags trial)", output)
+        self.assertIn("Pre-reset version query skipped.", output)
+        self.assertIn("Pre-reset state  pov_valid=0  available=0", output)
+        self.assertIn("Post-reset state  pov_valid=0  available=0", output)
+        self.assertIn("pre-reset record: 18.58s", output)
+        self.assertIn("firmware 7.987s + loader 8.589s + Linux 2.000s", output)
+        self.assertIn("Physical button time unknown.", output)
+        self.assert_no_observed_byte(output)
+        for value in (BOOT_ID, INVOCATION, old_boot.replace("-", ""), old_invocation, "ack-flags"):
+            self.assertNotIn(value, output)
+
+    def test_early_ack_report_matches_71_for_complete_and_ambiguous_records(self):
+        self.write_receipt(self.ack_flags_slot)
+        self.assertIn("No early ACK flags trial boot selected", self.cli("--selected-ack-early"))
+        self.run.assert_not_called()
+        self.write_receipt(self.ack_early_slot)
+        for messages, expected in (
+            (ACK_SEQUENCE, "The observed ACK flags were 0xa5 (expected 0x07)."),
+            ((PRE72, ACK_FLAGS, ACK_INVALID, RESET, POST72), "The ACK flags differed"),
+            ((PRE3, MEASURED_CHECK, ACK_INVALID, RESET, POST72), "Expected a POV counters record"),
+        ):
+            rows = selected_rows(*messages, WAIT)
+            original = self.replay(rows, "--selected-ack-flags")
+            early = self.replay(rows, "--selected-ack-early")
+            self.assertIn(expected, early)
+            self.assertEqual(
+                early, original.replace("(ACK flags trial)", "(early ACK flags trial)")
+            )
+
     def test_independent_receipt_and_confirmed_byte_in_timestamp_order(self):
         self.assertEqual(script["ACK_FLAGS_SLOT"], "/var/lib/mrgf-fp-ack-flags/slot/used")
         self.write_receipt(self.counters_slot)
@@ -1309,6 +1360,7 @@ class AckFlagsReport(ReceiptReport):
 
     def test_observed_check_requires_its_own_process_and_invocation(self):
         self.write_receipt(self.ack_flags_slot)
+        self.write_receipt(self.ack_early_slot)
         for index in range(len(ACK_SEQUENCE)):
             for changes in (
                 {"_BOOT_ID": "b" * 32}, {"_PID": "122"}, {"_PID": None},
@@ -1321,6 +1373,7 @@ class AckFlagsReport(ReceiptReport):
                     rows = selected_rows(*ACK_SEQUENCE)
                     rows[index].update(changes)
                     self.assert_no_observed_byte(self.replay(rows, "--selected-ack-flags"))
+                    self.assert_no_observed_byte(self.replay(rows, "--selected-ack-early"))
                     self.assert_no_observed_byte(self.replay(rows, "--boot", "0"))
 
     def test_other_complete_71_outcomes_keep_their_meaning(self):

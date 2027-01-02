@@ -74,7 +74,14 @@ ACK_FLAGS = Profile(
     env_file="ack-flags.env",
     selector_flag="--ack-flags",
 )
-DROP_ORDER = (ACK_FLAGS, COUNTERS, RETRY, PHASES, V3)
+EARLY = Profile(
+    "mrgf-fp-ack-early",
+    "71-mrgf-fp-ack-early.conf",
+    None,
+    env_file="ack-early.env",
+    selector_flag="--ack-early",
+)
+DROP_ORDER = (EARLY, ACK_FLAGS, COUNTERS, RETRY, PHASES, V3)
 
 
 def manifest(profile, files):
@@ -97,7 +104,7 @@ def pack(profile, library, output):
         "report.py": (here.parent / "report.py").read_bytes(),
         "profile": profile.name.encode("ascii"),
     }
-    if profile is not RETRY:
+    if profile.digest is not None:
         files[LIB] = library.read_bytes()
         check_library(profile, files[LIB])
     files["checksums"] = manifest(profile, files)
@@ -125,7 +132,7 @@ def payload(archive):
         ):
             raise ValueError("安装包文件清单不符")
         files = {name: bundle.read(name) for name in profile.names}
-        if profile is not RETRY:
+        if profile.digest is not None:
             check_library(profile, files[LIB])
         files["checksums"] = manifest(profile, files)
         if files["checksums"] != bundle.read("checksums"):
@@ -173,17 +180,23 @@ def state_lock(state, create=False, *, shared=False, nonblocking=False):
         os.close(fd)
 
 
-def same_file(path, data, mode):
-    try:
-        metadata = path.lstat()
-    except FileNotFoundError:
-        return False
+def read_managed(path, mode):
+    metadata = path.lstat()
     if (
         not stat.S_ISREG(metadata.st_mode)
         or metadata.st_uid != os.geteuid()
         or stat.S_IMODE(metadata.st_mode) != mode
-        or path.read_bytes() != data
     ):
+        raise ValueError(f"现有文件与本次安装不符  {path}")
+    return path.read_bytes()
+
+
+def same_file(path, data, mode):
+    try:
+        current = read_managed(path, mode)
+    except FileNotFoundError:
+        return False
+    if current != data:
         raise ValueError(f"现有文件与本次安装不符  {path}")
     return True
 
@@ -261,6 +274,8 @@ def check_loaded(profile):
     if profile is not V3 and not has_v3:
         suffix = suffix[:-1]
     expected_drops = [p for p in drops if Path(p).name == "70-mrgf-fp-status.conf"]
+    if profile is EARLY and len(expected_drops) != 1:
+        raise ValueError("缺少唯一的 70 指纹服务配置")
     expected_drops += [str(p.drop) for p in suffix]
     tail = []
     commands = []
@@ -298,13 +313,17 @@ def check_loaded(profile):
         )
 
 
+def payload_mode(name):
+    return 0o755 if name in (LIB, "select.sh") else 0o644
+
+
 def inspect_payload(base, files, install=False):
     trusted_directory(base, 0o755 if install else None)
     allowed = set(files) | {f".{name}.mrgf-installing" for name in files}
     if any(item.name not in allowed for item in base.iterdir()):
         raise ValueError(f"实验库目录中有本安装包以外的文件  {base}")
     for name, data in files.items():
-        mode = 0o755 if name in (LIB, "select.sh") else 0o644
+        mode = payload_mode(name)
         if install:
             put_once(base / name, data, mode)
         elif not same_file(base / name, data, mode):
@@ -339,6 +358,7 @@ def outcome(profile):
             RETRY: "--selected-retry",
             COUNTERS: "--selected-counters",
             ACK_FLAGS: "--selected-ack-flags",
+            EARLY: "--selected-ack-early",
         }[profile]
         return f"该次名额已占用。可运行 sudo -- /usr/bin/python3 -I -S -B {profile.base}/report.py {option}。"
     if not os.path.lexists(state / "armed"):
@@ -418,6 +438,8 @@ def completed_receipt(profile, *, disabled_ok=False):
         PHASES: "细分实验",
         RETRY: "零帧复测",
         COUNTERS: "计数实验",
+        ACK_FLAGS: "确认标志实验",
+        EARLY: "提前首读实验",
     }[profile]
     if not disabled_ok and os.path.lexists(profile.state / "disabled"):
         raise ValueError(f"{description}已停用，保留原记录，本次复测未启用")
@@ -498,6 +520,25 @@ def check_saved_source(source, profile=RETRY):
             raise ValueError("复测所依据的原回执记录缺失")
 
 
+def check_early_library(files):
+    # 71 的旧版选择器和报告由原安装包管理，按原清单核对它们。
+    base = ACK_FLAGS.base
+    trusted_directory(base)
+    names = {path.name for path in base.iterdir()}
+    expected = {*ACK_FLAGS.names, "checksums"}
+    if stat.S_IMODE(base.stat().st_mode) != 0o755 or names != expected:
+        raise ValueError("确认标志实验的目录权限或文件清单有误")
+    deployed = {
+        name: read_managed(base / name, payload_mode(name)) for name in ACK_FLAGS.names
+    }
+    check_library(ACK_FLAGS, deployed[LIB])
+    if deployed["library.env"] != files["library.env"]:
+        raise ValueError("提前首读的加载配置与确认标志实验不一致")
+    if not same_file(base / "checksums", manifest(ACK_FLAGS, deployed), 0o644):
+        raise ValueError("确认标志实验缺少校验清单")
+    check_resolution([base, NORMAL])
+
+
 def counters_source(locks, profile=COUNTERS):
     """Check prior reservations under shared locks without reading old journals."""
     if any(
@@ -505,7 +546,8 @@ def counters_source(locks, profile=COUNTERS):
         for p in (LEGACY_ENTRY, profile.entry)
     ):
         raise ValueError("仍有临时实验环境，请等该次指纹服务结束")
-    required = (PHASES, RETRY, COUNTERS) if profile is ACK_FLAGS else (PHASES, RETRY)
+    # Receipts link from the oldest prerequisite to the immediate predecessor.
+    required = tuple(reversed(DROP_ORDER[DROP_ORDER.index(profile) + 1 : -1]))
     for older in (*required, V3):
         if os.path.lexists(older.entry) or older.entry.parent.is_symlink():
             raise ValueError("先前实验仍有临时环境，请等该次指纹服务结束")
@@ -551,7 +593,7 @@ def install(profile, files, *, snapshot=None):
     check_resolution([NORMAL])
     with ExitStack() as locks:
         source = {}
-        if profile in (RETRY, COUNTERS, ACK_FLAGS):
+        if profile in (RETRY, COUNTERS, ACK_FLAGS, EARLY):
             # Preserve terminal results even if the source journals have rotated.
             if os.path.lexists(state):
                 trusted_directory(state)
@@ -567,6 +609,8 @@ def install(profile, files, *, snapshot=None):
                 source = retry_source(files, check_history=True, snapshot=snapshot)
             else:
                 source = counters_source(locks, profile)
+                if profile is EARLY:
+                    check_early_library(files)
             if same_file(drop, files[drop.name], 0o644):
                 # A previous install may have stopped just before daemon-reload.
                 # Only recover our own complete deployment, then check the full unit.
@@ -583,7 +627,7 @@ def install(profile, files, *, snapshot=None):
         for name, data in source.items():
             put_once(state / name, data, 0o600)
         inspect_payload(base, files, install=True)
-        if profile is not RETRY:
+        if profile.digest is not None:
             check_resolution([base, NORMAL])
         put_once(drop, files[drop.name], 0o644)
         run("/usr/bin/systemctl", "daemon-reload")
@@ -638,9 +682,10 @@ def status(profile, files):
                 raise ValueError("实验状态目录权限或当前服务配置有误")
             inspect_payload(profile.base, files)
             check_loaded(profile)
-            if profile in (RETRY, COUNTERS, ACK_FLAGS) and not os.path.lexists(
-                state / "slot/used"
-            ):
+            used = os.path.lexists(state / "slot/used")
+            if profile is EARLY and used:
+                completed_receipt(profile)
+            elif profile in (RETRY, COUNTERS, ACK_FLAGS, EARLY) and not used:
                 if stat.S_IMODE((state / "slot").stat().st_mode) != 0o700:
                     raise ValueError("复测名额目录权限有误")
                 if profile is RETRY:
@@ -649,6 +694,8 @@ def status(profile, files):
                 else:
                     with ExitStack() as locks:
                         check_saved_source(counters_source(locks, profile), profile)
+                        if profile is EARLY:
+                            check_early_library(files)
         print(outcome(profile))
 
 
@@ -694,12 +741,16 @@ def main():
             "pack-after-empty", help="为细分实验首次读到零帧的机器生成一次独立复测包"
         )
         retry.add_argument("output", type=Path)
+        early = actions.add_parser(
+            "pack-early", help="复用已安装的确认标志实验库，生成一次提前首读对照包"
+        )
+        early.add_argument("output", type=Path)
     args = parser.parse_args()
     if args.action == "pack":
         pack(args.profile, args.library, args.output)
         return
-    if args.action == "pack-after-empty":
-        pack(RETRY, None, args.output)
+    if args.action in ("pack-after-empty", "pack-early"):
+        pack(RETRY if args.action == "pack-after-empty" else EARLY, None, args.output)
         return
     if args.action == "report":
         from report import main as report_main

@@ -16,6 +16,7 @@ PHASES_SLOT = "/var/lib/mrgf-fp-version-phases/slot/used"
 RETRY_SLOT = "/var/lib/mrgf-fp-retry-empty/slot/used"
 COUNTERS_SLOT = "/var/lib/mrgf-fp-pov-counters/slot/used"
 ACK_FLAGS_SLOT = "/var/lib/mrgf-fp-ack-flags/slot/used"
+ACK_EARLY_SLOT = "/var/lib/mrgf-fp-ack-early/slot/used"
 BOOT_RECEIPT = rb"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\n"
 INVOCATION_RECEIPT = rb"[0-9a-f]{32}\n"
 NO_V3_READING = (
@@ -465,8 +466,9 @@ def first_read_timing(startups, records, driver_boot):
 
 def report(boot, *, invocation=None, trial=None):
     selected = trial is not None
-    counters = selected and trial.slot in (COUNTERS_SLOT, ACK_FLAGS_SLOT)
-    ack_flags = not selected or trial.slot == ACK_FLAGS_SLOT
+    ack_trial = selected and trial.slot in (ACK_FLAGS_SLOT, ACK_EARLY_SLOT)
+    counters = ack_trial or (selected and trial.slot == COUNTERS_SLOT)
+    ack_flags = not selected or ack_trial
     phases = selected and trial.slot != SELECTED_SLOT
     title = f"Boot {boot}"
     driver_filters = ()
@@ -630,6 +632,7 @@ def main(argv=None):
         ("--selected-retry", RETRY_SLOT, "retry after empty state"),
         ("--selected-counters", COUNTERS_SLOT, "POV counters trial"),
         ("--selected-ack-flags", ACK_FLAGS_SLOT, "ACK flags trial"),
+        ("--selected-ack-early", ACK_EARLY_SLOT, "early ACK flags trial"),
     ):
         modes.add_argument(
             flag,

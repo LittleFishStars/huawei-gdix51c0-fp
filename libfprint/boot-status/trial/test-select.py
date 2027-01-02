@@ -57,6 +57,9 @@ class Selection(unittest.TestCase):
         self.counters_state = self.root / "counters-state"
         self.counters_run = self.root / "counters-run"
         self.counters_base = self.root / "counters-base"
+        self.ack_state = self.root / "ack-state"
+        self.ack_run = self.root / "ack-run"
+        self.ack_base = self.root / "ack-base"
         self.bin = self.root / "bin"
         for path in (
             self.base,
@@ -93,11 +96,27 @@ class Selection(unittest.TestCase):
 
         self.env = self.base / "library.env"
         self.env.write_text("SYNTHETIC=1\n")
-        retry = "--retry-empty" in self.arguments
-        if retry:
-            self.phase_base.mkdir()
-            self.phase_base.chmod(0o755)
-        self.library = (self.phase_base if retry else self.base) / "libfprint-2.so.2"
+        borrowed = {
+            ("--retry-empty",): (
+                self.phase_base,
+                "fd2dc74eb3bcdcb3ca70bea52a134359dbe85d84a614e77dbafcc911e9131619",
+            ),
+            ("--ack-early",): (
+                self.ack_base,
+                "f425ce0c9352f23f3035cda02f9fea65bf567dd3e1f9d37008f469d08fd9fae7",
+            ),
+        }
+        library_base, digest = borrowed.get(self.arguments, (self.base, None))
+        if digest:
+            library_base.mkdir()
+            library_base.chmod(0o755)
+        if "--ack-early" in self.arguments:
+            self.env.write_bytes((HERE / "ack-early.env").read_bytes())
+            self.env.chmod(0o644)
+            old_env = self.ack_base / "library.env"
+            old_env.write_bytes(self.env.read_bytes())
+            old_env.chmod(0o644)
+        self.library = library_base / "libfprint-2.so.2"
         self.library.write_bytes(b"synthetic library\n")
         self.library.chmod(0o755)
         self.script = self.base / "select.sh"
@@ -116,6 +135,9 @@ class Selection(unittest.TestCase):
             "/run/mrgf-fp-retry-empty": self.retry_run,
             "/var/lib/mrgf-fp-pov-counters": self.counters_state,
             "/run/mrgf-fp-pov-counters": self.counters_run,
+            "/opt/mrgf-fp-ack-flags": self.ack_base,
+            "/var/lib/mrgf-fp-ack-flags": self.ack_state,
+            "/run/mrgf-fp-ack-flags": self.ack_run,
             "/etc/systemd/system/fprintd.service.d/75-mrgf-fp-version.conf": self.v3_drop,
             "/run/mrgf-fp-status/trial.env": self.old,
             "/proc/sys/kernel/random/boot_id": self.boot,
@@ -128,8 +150,7 @@ class Selection(unittest.TestCase):
         }.items():
             self.assertIn(src, selector)
             selector = selector.replace(src, shell(dest))
-        if retry:
-            digest = "fd2dc74eb3bcdcb3ca70bea52a134359dbe85d84a614e77dbafcc911e9131619"
+        if digest:
             self.assertEqual(selector.count(digest), 1)
             selector = selector.replace(
                 digest, hashlib.sha256(self.library.read_bytes()).hexdigest()
@@ -776,7 +797,7 @@ class CountersSelection(PhaseSelection):
             self.sources.append((used, runtime, saved))
             saved = state
 
-    def test_profile_uses_own_library_and_predecessors_stay_spent(self):
+    def test_profile_uses_expected_library_and_predecessors_stay_spent(self):
         paths = [
             path
             for used, _, saved in self.sources
@@ -921,6 +942,81 @@ class AckFlagsSelection(CountersSelection):
         copy = self.counters_state / "source-invocation"
         executable(self.bin / "sync", f"echo {'7' * 32} > {shell(copy)}")
         self.assertEqual(self.select(), b"")
+        self.spent()
+
+
+class AckEarlySelection(AckFlagsSelection):
+    arguments = ("--ack-early",)
+    published = b"mrgf-fp-ack-early environment published\n"
+
+    def predecessors(self):
+        return (
+            (self.ack_state, self.ack_run, INITIAL.replace("1", "7"), "b" * 32),
+            *super().predecessors(),
+        )
+
+    def setUp(self):
+        super().setUp()
+        self.ack_used = self.ack_state / "slot/used"
+
+    def test_separate_controls_load_only_the_deployed_ack_library(self):
+        self.assertEqual(self.env.read_bytes(), (HERE / "ack-flags.env").read_bytes())
+        self.assertEqual(self.library.parent, self.ack_base)
+        self.assertFalse((self.base / self.library.name).exists())
+        self.assertNotIn(self.library.name, self.sums.read_text())
+        self.assertEqual(self.select(), self.published)
+        self.assertEqual(self.entry.readlink(), self.env)
+        self.assertFalse((self.ack_run / "trial.env").exists())
+
+    def test_missing_or_redirected_ack_library_cannot_use_a_local_copy(self):
+        copy = self.base / self.library.name
+        self.library.rename(copy)
+        self.skipped()
+        self.library.symlink_to(copy)
+        self.skipped()
+        self.library.unlink()
+        copy.rename(self.library)
+        for path in (self.ack_base, self.library):
+            path.chmod(0o777)
+            self.skipped()
+            path.chmod(0o755)
+        saved = self.root / "original-ack-base"
+        self.ack_base.rename(saved)
+        self.ack_base.symlink_to(saved, target_is_directory=True)
+        self.skipped()
+
+    def test_ack_library_checked_before_and_after_reservation(self):
+        original = self.library.read_bytes()
+        change = f"echo changed > {shell(self.library)}"
+        self.journal_reply(f"{change}\necho poweroff.target")
+        self.skipped()
+        self.library.write_bytes(original)
+        self.journal_reply()
+        executable(self.bin / "sync", f'/usr/bin/sync "$@"\n{change}')
+        self.assertEqual(self.select(), b"")
+        self.library.write_bytes(original)
+        self.spent()
+
+    def test_old_ack_slot_required_even_with_a_matching_saved_receipt(self):
+        saved = self.root / "original-ack-used"
+        self.ack_used.rename(saved)
+        self.skipped()
+        self.ack_used.symlink_to(saved, target_is_directory=True)
+        self.skipped()
+        self.assertFalse(self.args.exists())
+        self.ack_used.unlink()
+        saved.rename(self.ack_used)
+        executable(self.bin / "sync", f"mv -- {shell(self.ack_used)} {shell(saved)}")
+        self.assertEqual(self.select(), b"")
+        saved.rename(self.ack_used)
+        self.spent()
+
+    def test_old_ack_environment_appearing_after_reservation(self):
+        older = self.ack_run / "trial.env"
+        executable(self.bin / "sync", f"ln -sT -- {shell(self.ack_base / 'library.env')} {shell(older)}")
+        self.assertEqual(self.select(), b"")
+        self.assertEqual(older.readlink(), self.ack_base / "library.env")
+        older.unlink()
         self.spent()
 
 

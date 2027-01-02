@@ -63,6 +63,8 @@ def show(*profiles, merged=False):
             flag = " --pov-counters"
         elif profile is trial.ACK_FLAGS:
             flag = " --ack-flags"
+        elif profile is trial.EARLY:
+            flag = " --ack-early"
         commands += [
             exec_value(f"/usr/bin/rm -f -- {profile.entry}"),
             exec_value(f"{TIMEOUT} {profile.base}/select.sh{flag}"),
@@ -93,12 +95,13 @@ class ManagedFixture(unittest.TestCase):
         self.addCleanup(fs.doCleanups)
         fs.setUp()
         self.files = {
-            trial.LIB: fs.library.read_bytes(),
             "library.env": fs.env.read_bytes(),
             "select.sh": fs.script.read_bytes(),
             self.profile.drop.name: (HERE / self.profile.drop.name).read_bytes(),
             "report.py": b"# synthetic report\n",
         }
+        if self.profile.digest is not None:
+            self.files[trial.LIB] = fs.library.read_bytes()
         self.files["checksums"] = trial.manifest(self.profile, self.files)
         fs.base.rename(fs.root / "source")
         fs.state.rename(fs.root / "fixture-state")
@@ -789,9 +792,14 @@ class CountersManagement(ManagedFixture):
             (trial.PHASES, fs.phase_base, fs.phase_state, fs.phase_run),
             (trial.V3, fs.v3_base, fs.v3_state, fs.v3_run),
         )
-        if self.profile is trial.ACK_FLAGS:
+        if self.profile in (trial.ACK_FLAGS, trial.EARLY):
             predecessors = (
                 (trial.COUNTERS, fs.counters_base, fs.counters_state, fs.counters_run),
+                *predecessors,
+            )
+        if self.profile is trial.EARLY:
+            predecessors = (
+                (trial.ACK_FLAGS, fs.ack_base, fs.ack_state, fs.ack_run),
                 *predecessors,
             )
         self.older = tuple(older for older, *_ in predecessors)
@@ -805,7 +813,8 @@ class CountersManagement(ManagedFixture):
                     entry=runtime / "trial.env",
                 )
             )
-            base.mkdir()
+            if older is not trial.ACK_FLAGS:
+                base.mkdir()
             for path in (older.drop, base / older.drop.name):
                 path.write_bytes((HERE / older.drop.name).read_bytes())
                 path.chmod(0o644)
@@ -839,7 +848,8 @@ class CountersManagement(ManagedFixture):
             predecessor = self.older[0].state / "slot/used" / field
             self.assertEqual(marker.read_bytes(), saved[predecessor])
             self.assertEqual(stat.S_IMODE(marker.stat().st_mode), 0o600)
-        self.resolve.assert_called_with([self.profile.base, trial.NORMAL])
+        library_owner = trial.ACK_FLAGS if self.profile is trial.EARLY else self.profile
+        self.resolve.assert_called_with([library_owner.base, trial.NORMAL])
         self.assertIn("已就绪", self.status())
         first = fs.armed.read_bytes()
         self.now.return_value += 60
@@ -1053,7 +1063,221 @@ class AckFlagsManagement(CountersManagement):
         self.assertEqual(receipt, {p: p.read_bytes() for p in fs.used.iterdir()})
 
 
+class EarlyManagement(CountersManagement):
+    profile = trial.EARLY
+    fixture = selector.AckEarlySelection
+    report_flag = "--selected-ack-early"
+
+    def setUp(self):
+        super().setUp()
+        parent = trial.ACK_FLAGS
+        digest = hashlib.sha256(self.fs.library.read_bytes()).hexdigest()
+        self.enterContext(patch.object(parent, "digest", digest))
+        for name, mode in (("report.py", 0o644), ("select.sh", 0o755)):
+            path = parent.base / name
+            path.write_bytes(b"# previous release\n")
+            path.chmod(mode)
+        self.write_parent_manifest()
+
+    def write_parent_manifest(self):
+        parent = trial.ACK_FLAGS
+        files = {name: (parent.base / name).read_bytes() for name in parent.names}
+        checksums = parent.base / "checksums"
+        checksums.write_bytes(trial.manifest(parent, files))
+        checksums.chmod(0o644)
+
+    def test_only_controls_installed_and_71_untouched_through_revoke(self):
+        parent = trial.ACK_FLAGS
+        saved = {
+            p: (p.stat().st_ino, p.read_bytes())
+            for p in (*parent.base.iterdir(), parent.drop)
+        }
+        self.install()
+        self.assertEqual({p.name for p in self.fs.base.iterdir()}, set(self.files))
+        self.assertNotIn(trial.LIB, self.files)
+        self.assertIn("已就绪", self.status())
+        self.install()
+        self.disable()
+        self.disable()
+        self.assertEqual(saved, {p: (p.stat().st_ino, p.read_bytes()) for p in saved})
+        self.assertEqual(self.view, show(*self.older))
+        self.assertTrue(self.fs.ack_used.is_dir())
+        self.assertIn("已撤销", self.status())
+
+    def test_borrowed_files_must_match_deployed_manifest_and_fixed_digest(self):
+        parent = trial.ACK_FLAGS
+        extra = parent.base / "unexpected"
+        for installed in (False, True):
+            if installed:
+                self.install()
+            actions = (self.status, self.install) if installed else (self.install,)
+            for path in (*parent.base.iterdir(), parent.drop):
+                with self.subTest(path=path):
+                    data = path.read_bytes()
+                    path.write_bytes(b"changed\n")
+                    for action in actions:
+                        with self.assertRaises(ValueError):
+                            action()
+                    path.write_bytes(data)
+            for path in (parent.base, self.fs.library, parent.base / "select.sh"):
+                path.chmod(0o775)
+                for action in actions:
+                    with self.assertRaises(ValueError):
+                        action()
+                path.chmod(0o755)
+            extra.touch()
+            for action in actions:
+                with self.assertRaises(ValueError):
+                    action()
+            extra.unlink()
+            for path in (self.fs.library, parent.base / "library.env"):
+                data = path.read_bytes()
+                path.write_bytes(b"changed\n")
+                self.write_parent_manifest()
+                for action in actions:
+                    with self.assertRaises(ValueError):
+                        action()
+                path.write_bytes(data)
+                self.write_parent_manifest()
+            if not installed:
+                self.assertFalse(self.fs.state.exists())
+                self.assertFalse(self.profile.drop.exists())
+        self.assertIn("已就绪", self.status())
+
+    def test_missing_or_linked_71_files_stop_preflight(self):
+        parent = trial.ACK_FLAGS
+        saved = self.fs.root / "saved"
+        for path in (*parent.base.iterdir(), parent.base, parent.drop):
+            with self.subTest(path=path):
+                path.rename(saved)
+                with self.assertRaises((ValueError, FileNotFoundError)):
+                    self.install()
+                path.symlink_to(saved, target_is_directory=saved.is_dir())
+                with self.assertRaises(ValueError):
+                    self.install()
+                path.unlink()
+                saved.rename(path)
+        self.assertFalse(self.fs.state.exists())
+        self.assertFalse(self.fs.base.exists())
+        self.assertFalse(self.profile.drop.exists())
+
+    def test_resolution_and_loaded_order_required_before_arming_and_at_status(self):
+        def resolve(directories):
+            if directories != [trial.NORMAL]:
+                self.assertEqual(directories, [trial.ACK_FLAGS.base, trial.NORMAL])
+                raise ValueError("wrong library")
+
+        self.resolve.side_effect = resolve
+        with self.assertRaisesRegex(ValueError, "wrong library"):
+            self.install()
+        self.assertFalse(self.fs.state.exists())
+        self.resolve.side_effect = None
+        previous = self.view
+        self.view = show(*self.older[1:])
+        with self.assertRaises(ValueError):
+            self.install()
+        self.assertFalse(self.fs.state.exists())
+        self.view = previous
+        self.install()
+        self.resolve.side_effect = resolve
+        with self.assertRaisesRegex(ValueError, "wrong library"):
+            self.status()
+        self.resolve.side_effect = None
+        normal = self.view
+        for stale in (
+            show(trial.ACK_FLAGS, self.profile, *self.older[1:]),
+            normal.replace(" --ack-early ;", " ;"),
+            normal.replace(" --ack-flags ;", " ;"),
+            normal.replace(str(self.profile.drop.with_name("70-mrgf-fp-status.conf")), ""),
+        ):
+            self.view = stale
+            with self.assertRaises(ValueError):
+                self.status()
+
+    def test_71_receipt_must_be_distinct_and_linked_to_72(self):
+        fs = self.fs
+        for field in ("boot", "invocation"):
+            receipt = fs.ack_used / field
+            original = receipt.read_bytes()
+            for earlier in (fs.counters_used, fs.retry_used, fs.phase_used):
+                receipt.write_bytes((earlier / field).read_bytes())
+                with self.assertRaisesRegex(ValueError, "独立"):
+                    self.install()
+            receipt.write_bytes(original)
+        self.assertFalse(fs.state.exists())
+        self.install()
+        for state in (fs.ack_state, fs.state):
+            marker = state / "source-boot"
+            original = marker.read_bytes()
+            marker.write_bytes((fs.phase_used / "boot").read_bytes())
+            for action in (self.status, self.install):
+                with self.assertRaises(ValueError):
+                    action()
+            marker.write_bytes(original)
+
+    def test_v3_must_be_terminal_and_71_must_remain_enabled(self):
+        fs = self.fs
+        used = fs.v3_state / "slot/used"
+        used.rename(fs.root / "v3-claim")
+        with self.assertRaises(ValueError):
+            self.install()
+        fs.record(fs.v3_state / "disabled", "disabled")
+        fs.record(fs.ack_state / "disabled", "disabled")
+        with self.assertRaisesRegex(ValueError, "停用"):
+            self.install()
+        self.assertFalse(fs.state.exists())
+        (fs.ack_state / "disabled").unlink()
+        self.install()
+        self.assertIn("已就绪", self.status())
+
+    def test_spent_trial_remains_reportable_after_71_library_is_gone(self):
+        fs = self.fs
+        self.install()
+        fs.boot.write_text(selector.BOOT + "\n")
+        fs.select()
+        fs.library.unlink()
+        self.install()
+        self.assertIn(self.report_flag, self.status())
+        invocation = fs.used / "invocation"
+        saved = invocation.rename(fs.root / "saved")
+        with self.assertRaises(FileNotFoundError):
+            self.status()
+        self.install()
+        self.assertFalse(invocation.exists())
+        saved.rename(invocation)
+        self.disable()
+        self.assertFalse(os.path.lexists(fs.entry))
+        self.assertTrue(fs.used.is_dir())
+        self.assertTrue(fs.ack_used.is_dir())
+
+
 class Bundles(unittest.TestCase):
+    def test_early_cli_has_only_controls_and_uses_71_library(self):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            out = Path(tmp) / "mrgf-ack-early.pyz"
+            with patch.object(sys, "argv", [str(HERE / "trial.py"), "pack-early", str(out)]):
+                trial.main()
+            profile, files = trial.payload(out)
+            self.assertIs(profile, trial.EARLY)
+            self.assertEqual(profile.name, "mrgf-fp-ack-early")
+            self.assertEqual(profile.drop.name, "71-mrgf-fp-ack-early.conf")
+            self.assertNotIn(trial.LIB, files)
+            self.assertEqual(files["library.env"], (HERE / "ack-early.env").read_bytes())
+            self.assertEqual(files["library.env"], (HERE / "ack-flags.env").read_bytes())
+            self.assertIn(b"/select.sh --ack-early", files[profile.drop.name])
+            for name in ("install", "status", "disable"):
+                with (
+                    patch.object(sys, "argv", [str(out), name]),
+                    patch.object(os, "geteuid", return_value=0),
+                    patch.object(trial, name) as action,
+                ):
+                    trial.main()
+                    action.assert_called_once_with(profile, files)
+            with zipfile.ZipFile(out, "a") as archive:
+                archive.writestr(trial.LIB, b"unexpected")
+            with self.assertRaisesRegex(ValueError, "清单"):
+                trial.payload(out)
+
     def test_boot_report_does_not_require_install_or_read_receipts(self):
         with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
             archive = Path(tmp) / "offline.pyz"

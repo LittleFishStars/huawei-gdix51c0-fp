@@ -11,6 +11,7 @@ case $#:${1-} in
     1:--retry-empty) name=mrgf-fp-retry-empty ;;
     1:--pov-counters) name=mrgf-fp-pov-counters ;;
     1:--ack-flags) name=mrgf-fp-ack-flags ;;
+    1:--ack-early) name=mrgf-fp-ack-early ;;
     *) exit 0 ;;
 esac
 base=/opt/$name
@@ -73,6 +74,10 @@ retry_lock=
 counters_state=/var/lib/mrgf-fp-pov-counters
 counters_run=/run/mrgf-fp-pov-counters
 counters_lock=
+ack_state=/var/lib/mrgf-fp-ack-flags
+ack_run=/run/mrgf-fp-ack-flags
+ack_base=/opt/mrgf-fp-ack-flags
+ack_lock=
 
 # Check a prior reservation against the copy pinned by the next installer.
 # Keep read-only locks through the final recheck and publication.
@@ -95,7 +100,7 @@ source_unchanged() {
     prior_invocation=$REPLY
     read_record "$saved/source-invocation" 33 '^[0-9a-f]{32}$' &&
         [[ $REPLY == "$prior_invocation" ]] || return 1
-    if [[ $name == mrgf-fp-ack-flags ]]; then
+    if [[ $name == mrgf-fp-ack-* ]]; then
         # eligible() starts a fresh set on every pass through the chain.
         [[ ! -v 'seen_ids[$prior_boot]' && ! -v 'seen_ids[$prior_invocation]' ]] || return 1
         seen_ids[$prior_boot]=1
@@ -104,17 +109,26 @@ source_unchanged() {
 }
 
 borrowed_library_ok() {
-    local lib=$phase_base/libfprint-2.so.2
-    local digest=fd2dc74eb3bcdcb3ca70bea52a134359dbe85d84a614e77dbafcc911e9131619
-    [[ -d $phase_base && ! -L $phase_base && -O $phase_base &&
-       -f $lib && ! -L $lib && -O $lib && $(stat -c %a -- "$phase_base" "$lib") == $'755\n755' ]] &&
+    local directory digest
+    case $name in
+        mrgf-fp-retry-empty)
+            directory=$phase_base
+            digest=fd2dc74eb3bcdcb3ca70bea52a134359dbe85d84a614e77dbafcc911e9131619 ;;
+        mrgf-fp-ack-early)
+            directory=$ack_base
+            digest=f425ce0c9352f23f3035cda02f9fea65bf567dd3e1f9d37008f469d08fd9fae7 ;;
+        *) return 0 ;;
+    esac
+    local lib=$directory/libfprint-2.so.2
+    [[ -d $directory && ! -L $directory && -O $directory &&
+       -f $lib && ! -L $lib && -O $lib && $(stat -c %a -- "$directory" "$lib") == $'755\n755' ]] &&
         printf '%s  %s\n' "$digest" "$lib" | sha256sum --strict --status --check
 }
 
 available() {
     [[ ! -e disabled && ! -L disabled && -d $run && ! -L $run &&
        ! -e $run/trial.env && ! -L $run/trial.env && ! -e $old_env && ! -L $old_env &&
-       ( $name != mrgf-fp-ack-flags || ! -L ${old_env%/*} ) ]]
+       ( $name != mrgf-fp-ack-* || ! -L ${old_env%/*} ) ]]
 }
 available || exit 0
 [[ -d $base && ! -L $base && -f $base/checksums && ! -L $base/checksums &&
@@ -129,7 +143,7 @@ IFS= read -r boot < /proc/sys/kernel/random/boot_id || exit 0
 IFS= read -r model < /sys/class/dmi/id/product_name || exit 0
 [[ $model == MRGF-XX ]] || exit 0
 case $name in
-    mrgf-fp-retry-empty|mrgf-fp-pov-counters|mrgf-fp-ack-flags)
+    mrgf-fp-retry-empty|mrgf-fp-pov-counters|mrgf-fp-ack-*)
         private_dir slot && private_dir "$run" && [[ -O armed && $(stat -c %a -- armed) == 600 ]] || exit 0 ;;
 esac
 
@@ -138,6 +152,9 @@ eligible() {
     local -A seen_ids=(["$boot"]=1 ["${INVOCATION_ID,,}"]=1)
     available || return 1
     case $name in
+        mrgf-fp-ack-early)
+            source_unchanged "$ack_state" "$ack_run" "$child" ack_lock || return 1
+            child=$ack_state ;&
         mrgf-fp-ack-flags)
             source_unchanged "$counters_state" "$counters_run" "$child" counters_lock || return 1
             child=$counters_state ;&
@@ -181,7 +198,7 @@ previous=$(/usr/bin/journalctl "${files[@]}" --no-pager --quiet --boot="${boot//
     UNIT=poweroff.target UNIT=reboot.target) || exit 0
 [[ $previous == poweroff.target ]] || exit 0
 (cd "$base" && sha256sum --strict --status -c checksums) || exit 0
-[[ $name != mrgf-fp-retry-empty ]] || borrowed_library_ok || exit 0
+borrowed_library_ok || exit 0
 eligible || exit 0
 
 # The reservation survives restart, including failure between mkdir and ln.
@@ -190,9 +207,9 @@ printf '%s\n' "$boot" > slot/used/boot || exit 0
 printf '%s\n' "${INVOCATION_ID,,}" > slot/used/invocation || exit 0
 # Persist these specific entries before exposing the environment for this boot.
 sync -- slot/used/boot slot/used/invocation slot/used slot || exit 0
-[[ $name != mrgf-fp-retry-empty ]] || borrowed_library_ok || exit 0
+borrowed_library_ok || exit 0
 eligible || exit 0
 ln -sT -- "$base/library.env" "$run/trial.env" || exit 0
 case $name in
-    mrgf-fp-retry-empty|mrgf-fp-pov-counters|mrgf-fp-ack-flags) echo "$name environment published" ;;
+    mrgf-fp-retry-empty|mrgf-fp-pov-counters|mrgf-fp-ack-*) echo "$name environment published" ;;
 esac
