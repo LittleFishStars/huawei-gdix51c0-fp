@@ -69,6 +69,7 @@ for mode in pre-only v1 other late silent invalid valid; do
     ./test-before-reset "$mode"
 done
 python3 -I -S -B "$here/test-version-probe.py" "$driver" "$PWD"
+python3 -I -S -B "$here/test-pov-frame.py" "$driver" "$PWD"
 python3 -I -S -B "$here/test-report.py"
 python3 -I -S -B "$here/trial/test-select.py"
 python3 -I -S -B "$here/trial/test-manage.py"

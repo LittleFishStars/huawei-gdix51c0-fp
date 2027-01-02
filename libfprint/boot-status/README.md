@@ -107,6 +107,13 @@ bash libfprint/boot-status/build.sh "$work/build"
 
 [构建脚本](build.sh) 校验两份固定版本的源码，应用项目补丁和[观察补丁](observe.patch)，在 `$work/build` 下生成 `libfprint-2.so.2`。脚本不安装库或访问读头。离线重建可将 `FP_ARCHIVES` 设为存放上次构建的 `exact.tar.gz` 和 `source.tar.gz` 的目录绝对路径。
 
+构建还会用合成数据检查[开机候选帧](report.md#开机候选帧的离线验证)的长度、类型、校验、解码方向和原 Chicago 比对路径。该测试独立编译，三种诊断库均不请求开机图像。要在上一步的构建目录中单独复跑六组测试，执行以下命令。输出应从 `ok 1 /pov/boundaries` 到 `ok 6 /pov/driver-path`。
+
+```bash
+python3 -I -S -B libfprint/boot-status/test-pov-frame.py \
+    "$work/build/src/libfprint/drivers/gdix51c0" "$work/build"
+```
+
 在同一个 shell 可按需生成细分诊断库或带额外计数的细分诊断库。三种构建执行相同的设备读写，使用相同的等待预算和校验条件。各安装包按独立的固定摘要校验相应的库。
 
 ```bash
